@@ -56,7 +56,7 @@ app.get('/', (_req: Request, res: Response) => {
 app.get('/api/version', (_req: Request, res: Response) => {
   res.json({
     latestVersion: '1.0.9',
-    latestVersionCode: 10,
+    latestVersionCode: 11,
     minRequiredVersion: '1.0.0',
     apkDownloadUrl: 'https://domiapp.adhsolutions.tech/downloads/domy.apk',
     releaseNotes: 'Rastreo GPS en segundo plano continuo con pantalla bloqueada, sincronización en tiempo real en mapa del cliente, chat bidireccional instantáneo con indicador de escritura, eliminación de parpadeo en barra superior del conductor y módulo de Mis Calificaciones & Reseñas.',

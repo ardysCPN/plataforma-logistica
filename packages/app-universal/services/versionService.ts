@@ -1,5 +1,5 @@
 let detectedVersion = '1.0.9';
-let detectedVersionCode = 10;
+let detectedVersionCode = 11;
 
 try {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
