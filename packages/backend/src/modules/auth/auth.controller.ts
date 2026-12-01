@@ -85,6 +85,21 @@ export const authController = {
     }
   },
 
+  async savePushToken(req: Request, res: Response): Promise<void> {
+    try {
+      if (!req.user) {
+        res.status(401).json({ error: 'No autenticado' });
+        return;
+      }
+      const { pushToken } = req.body as { pushToken?: string | null };
+      await authService.savePushToken(req.user.id, pushToken || null);
+      res.json({ success: true });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Error guardando token push';
+      res.status(400).json({ error: message });
+    }
+  },
+
   async getPublicCourier(req: Request, res: Response): Promise<void> {
     try {
       const { id } = req.params;

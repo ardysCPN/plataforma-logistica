@@ -3,6 +3,7 @@ import jwt from 'jsonwebtoken';
 import { env } from '../config/env';
 import { db } from '../config/database';
 import { chatService } from '../modules/chat/chat.service';
+import { pushNotificationService } from '../services/pushNotification.service';
 import { AuthUser } from '../middlewares/auth';
 import {
   SOCKET_EVENTS,
@@ -183,6 +184,21 @@ export const socketEvents = {
       }
       broadcaster.emit(SOCKET_EVENTS.CHAT_RECEIVE, message);
     }
+    if (message?.recipientId && message.recipientId !== message.senderId) {
+      pushNotificationService
+        .sendToUser(message.recipientId, {
+          title: `💬 Mensaje de ${message.senderName || 'DOMY'}`,
+          body: String(message.content || 'Nuevo mensaje recibido').slice(0, 140),
+          channelId: 'domy_messages',
+          ttl: 3600,
+          data: {
+            type: 'CHAT',
+            orderId: message.orderId,
+            groupKey: `chat_${message.orderId}`,
+          },
+        })
+        .catch(() => {});
+    }
   },
 
   emitChatTyping(
@@ -217,9 +233,12 @@ export const socketEvents = {
 
   emitOrderAssigned(orderId: string, payload: SocketOrderAssignedPayload) {
     if (ioInstance) {
-      ioInstance.to(`order:${orderId}`).emit(SOCKET_EVENTS.ORDER_ASSIGNED, payload);
-      ioInstance.to(`user:${payload.courier.id}`).emit(SOCKET_EVENTS.ORDER_ASSIGNED, payload);
-      ioInstance.to(`user:${payload.client.id}`).emit(SOCKET_EVENTS.ORDER_ASSIGNED, payload);
+      // Encadenar salas en un solo .emit() para que Socket.IO dedupliche y no dispare doble evento al conductor/cliente
+      ioInstance
+        .to(`order:${orderId}`)
+        .to(`user:${payload.courier.id}`)
+        .to(`user:${payload.client.id}`)
+        .emit(SOCKET_EVENTS.ORDER_ASSIGNED, payload);
 
       // Notificar de inmediato a todos los conductores que la orden fue tomada
       // para que desaparezca de su lista de disponibles

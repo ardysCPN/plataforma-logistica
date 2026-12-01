@@ -21,7 +21,7 @@ import { api } from '../../services/api';
 import { getSocket } from '../../services/socket';
 import { locationTracker, setActiveOrdersForTracker } from '../../services/locationTracker';
 import { notificationService } from '../../services/notificationService';
-import { soundNotification } from '../../services/soundNotification';
+import { DEFAULT_CITY_CENTER } from '../../services/geocodingService';
 import { versionService, VersionCheckResult } from '../../services/versionService';
 import { formatServiceType, formatOrderStatus, getServiceIcon } from '../../utils/formatters';
 import {
@@ -40,11 +40,16 @@ export default function CourierHomeScreen() {
   const [availableOrders, setAvailableOrders] = useState<SocketOrderNewAvailablePayload[]>([]);
   const [corridorAlerts, setCorridorAlerts] = useState<SocketCorridorAlertPayload[]>([]);
   const [activeOrders, setActiveOrders] = useState<ServiceOrder[]>([]);
-  const [courierLocation, setCourierLocation] = useState<GeoPoint | null>(() => locationTracker.getCachedLocation());
+  const [courierLocation, setCourierLocation] = useState<{ latitude: number; longitude: number; bearing?: number } | null>(() =>
+    locationTracker.getCachedLocation()
+  );
+  const [bgGpsGranted, setBgGpsGranted] = useState<boolean>(true);
   const [submittedBids, setSubmittedBids] = useState<Record<string, number>>({});
   const [locatingGps, setLocatingGps] = useState(false);
   const [previewOrder, setPreviewOrder] = useState<SocketOrderNewAvailablePayload | null>(null);
   const lastChatMsgIdRef = useRef<string | null>(null);
+  const chatModalVisibleRef = useRef(false);
+  const selectedOrderIdForChatRef = useRef<string | null>(null);
 
   // Modo Oscuro (Feature 7)
   const [darkMode, setDarkMode] = useState(false);
@@ -76,12 +81,31 @@ export default function CourierHomeScreen() {
   const [counterOfferOrderId, setCounterOfferOrderId] = useState<string | null>(null);
   const [customCounterOffer, setCustomCounterOffer] = useState<string>('');
 
-  // Capturar GPS explícitamente
+  useEffect(() => {
+    chatModalVisibleRef.current = chatModalVisible;
+    selectedOrderIdForChatRef.current = selectedOrderIdForChat;
+  }, [chatModalVisible, selectedOrderIdForChat]);
+
+  // Suscripción en vivo a posición y rumbo GPS (mantiene el mapa 3D sincronizado con la dirección real)
+  useEffect(() => {
+    const unsubscribe = locationTracker.subscribeLocation((liveLoc) => {
+      setCourierLocation({
+        latitude: liveLoc.latitude,
+        longitude: liveLoc.longitude,
+        bearing: liveLoc.bearing,
+      });
+    });
+    return unsubscribe;
+  }, []);
+
+  // Capturar GPS explícitamente (y asegurar permiso en segundo plano)
   const handleCaptureGps = async () => {
     setLocatingGps(true);
     try {
-      const granted = await locationTracker.requestPermissions();
+      const granted = await locationTracker.requestPermissions(true);
       if (granted) {
+        const bgGranted = await locationTracker.hasBackgroundPermission();
+        setBgGpsGranted(bgGranted);
         const loc = await locationTracker.getCurrentLocation();
         if (loc) {
           setCourierLocation(loc);
@@ -122,11 +146,13 @@ export default function CourierHomeScreen() {
       setCourierLocation(cached);
     }
 
-    locationTracker.requestPermissions().then(async (granted) => {
+    locationTracker.requestPermissions(true).then(async (granted) => {
       if (granted && isMounted) {
+        const bgGranted = await locationTracker.hasBackgroundPermission();
+        if (isMounted) setBgGpsGranted(bgGranted);
         const loc = await locationTracker.getCurrentLocation();
         if (loc && isMounted) {
-          setCourierLocation({ latitude: loc.latitude, longitude: loc.longitude });
+          setCourierLocation({ latitude: loc.latitude, longitude: loc.longitude, bearing: loc.bearing });
         }
         locationTracker.startTracking(activeOrders.map((o) => o.id));
       }
@@ -158,17 +184,31 @@ export default function CourierHomeScreen() {
     const socket = getSocket();
 
     const handleNewOrder = (order: SocketOrderNewAvailablePayload) => {
-      setAvailableOrders((prev) => [order, ...prev.filter((o) => o.orderId !== order.orderId)]);
-      notificationService.showSystemNotification({
-        title: '🔔 ¡Nuevo Servicio Solicitado!',
-        body: `Se solicita ${formatServiceType(order.serviceType)} en ${order.originAddress || 'tu zona'}. Tarifa: $${Number(order.offeredPrice || 0).toLocaleString()} COP`,
-        sound: true,
-      });
-      setActiveNotification({
-        id: `order_${Date.now()}`,
-        type: 'STATUS',
-        title: '🔔 ¡Nuevo Servicio Solicitado!',
-        message: `Se solicita ${formatServiceType(order.serviceType)} en ${order.originAddress || 'tu zona'}. Tarifa: $${Number(order.offeredPrice || 0).toLocaleString()} COP`,
+      setAvailableOrders((prev) => {
+        const next = [order, ...prev.filter((o) => o.orderId !== order.orderId)];
+        const count = next.length;
+        const formattedPrice = Number(order.offeredPrice || 0).toLocaleString('es-CO');
+        const bodyText = `${formatServiceType(order.serviceType)} en ${order.originAddress || 'tu zona'} • $${formattedPrice} COP`;
+
+        // Agrupar notificaciones bajo un solo ID estable (sin parpadeo ni avalancha de alertas)
+        setActiveNotification({
+          id: 'courier_new_orders',
+          updatedAt: Date.now(),
+          type: 'STATUS',
+          title: count > 1 ? `🔔 ${count} servicios disponibles cerca` : '🔔 ¡Nuevo Servicio Solicitado!',
+          message: bodyText,
+        });
+
+        notificationService.showSystemNotification({
+          title: '🔔 ¡Nuevo Servicio Solicitado!',
+          groupedTitle: (c) => `🔔 ${c} nuevos servicios disponibles`,
+          body: bodyText,
+          sound: true,
+          groupKey: 'domy_new_orders',
+          data: { orderId: order.orderId, type: 'NEW_ORDER' },
+        });
+
+        return next;
       });
     };
 
@@ -239,9 +279,10 @@ export default function CourierHomeScreen() {
             socket.emit('order:join', payload.orderId);
             // 2. Iniciar rastreo de ubicación de inmediato
             locationTracker.startTracking([payload.orderId]);
-            // 3. Emitir notificación superior y sistema
+            // 3. Emitir notificación agrupada (primer plano: banner limpio; segundo plano: nativa del SO)
             setActiveNotification({
-              id: `assigned_${Date.now()}`,
+              id: `assigned_${payload.orderId}`,
+              updatedAt: Date.now(),
               type: 'STATUS',
               title: '🎉 ¡Pedido Adjudicado!',
               message: 'El cliente ha aceptado tu tarifa. Dirígete al punto de recogida.',
@@ -250,6 +291,8 @@ export default function CourierHomeScreen() {
               title: '🎉 ¡Pedido Adjudicado!',
               body: 'El cliente ha aceptado tu tarifa. Dirígete al punto de recogida.',
               sound: true,
+              groupKey: `assigned_${payload.orderId}`,
+              data: { orderId: payload.orderId, type: 'ORDER_ASSIGNED' },
             });
           }
         } catch {
@@ -263,11 +306,14 @@ export default function CourierHomeScreen() {
         if (msg.id && lastChatMsgIdRef.current === msg.id) return;
         lastChatMsgIdRef.current = msg.id || null;
 
-        soundNotification.playMessageTone();
-        setUnreadChatsCount((prev) => prev + 1);
-        if (!chatModalVisible) {
+        const isViewingThisChat =
+          chatModalVisibleRef.current && selectedOrderIdForChatRef.current === msg.orderId;
+
+        if (!isViewingThisChat) {
+          setUnreadChatsCount((prev) => prev + 1);
           setActiveNotification({
-            id: `chat_${Date.now()}`,
+            id: `chat_${msg.orderId}`,
+            updatedAt: Date.now(),
             type: 'CHAT',
             title: `💬 Mensaje de ${msg.senderName || 'Cliente'}`,
             message: msg.content,
@@ -276,15 +322,17 @@ export default function CourierHomeScreen() {
               setChatModalVisible(true);
             },
           });
+          notificationService.showSystemNotification({
+            title: `💬 Mensaje de ${msg.senderName || 'Cliente'}`,
+            groupedTitle: (c) => `💬 ${c} mensajes nuevos de ${msg.senderName || 'Cliente'}`,
+            body: msg.content,
+            sound: true,
+            channelType: 'MESSAGES',
+            soundType: 'MESSAGE',
+            groupKey: `chat_${msg.orderId}`,
+            data: { orderId: msg.orderId, type: 'CHAT' },
+          });
         }
-        notificationService.showSystemNotification({
-          title: `💬 Mensaje de ${msg.senderName || 'Cliente'}`,
-          body: msg.content,
-          sound: true,
-          channelType: 'MESSAGES',
-          soundType: 'MESSAGE',
-          data: { orderId: msg.orderId },
-        });
       }
     };
 
@@ -565,20 +613,43 @@ export default function CourierHomeScreen() {
         </View>
       )}
 
-      {/* Mapa del Domiciliario y Enrutamiento por Calles con Modo Oscuro */}
+      {/* Aviso discreto para activar GPS "Permitir todo el tiempo" si el conductor solo dio primer plano */}
+      {Platform.OS !== 'web' && !bgGpsGranted && (
+        <TouchableOpacity
+          onPress={() => {
+            Alert.alert(
+              'GPS en Segundo Plano',
+              'Para seguir recibiendo pedidos y transmitiendo tu ruta con la pantalla apagada, selecciona "Permitir todo el tiempo" en Ubicación.',
+              [
+                { text: 'Ahora no', style: 'cancel' },
+                { text: 'Abrir Ajustes', onPress: () => Linking.openSettings().catch(() => {}) },
+              ]
+            );
+          }}
+          className="bg-amber-500/95 px-4 py-2 flex-row items-center justify-between"
+        >
+          <Text className="text-slate-950 text-[11px] font-extrabold flex-1 mr-2">
+            📍 Activa ubicación "Todo el tiempo" para trabajar con pantalla bloqueada
+          </Text>
+          <Text className="text-slate-950 text-[11px] font-black underline">Activar</Text>
+        </TouchableOpacity>
+      )}
+
+      {/* Mapa del Domiciliario y Enrutamiento 3D por Calles */}
       <View style={{ height: 280, width: '100%', position: 'relative' }}>
         <UniversalMap
-          center={courierLocation || { latitude: 6.2442, longitude: -75.5812 }}
-          zoom={14}
+          center={courierLocation || DEFAULT_CITY_CENTER}
+          zoom={14.5}
           darkMode={darkMode}
+          navigationMode={activeOrders.length > 0}
           userLocation={courierLocation}
           courierLocation={courierLocation}
           origin={mapOrigin}
           destination={mapDestination}
           orderMarkers={processedOrders.map((o) => ({
             id: o.orderId,
-            latitude: o.originPoint?.latitude || 6.2442,
-            longitude: o.originPoint?.longitude || -75.5812,
+            latitude: o.originPoint?.latitude || DEFAULT_CITY_CENTER.latitude,
+            longitude: o.originPoint?.longitude || DEFAULT_CITY_CENTER.longitude,
             price: o.offeredPrice,
             serviceType: o.serviceType,
           }))}
@@ -1007,7 +1078,7 @@ export default function CourierHomeScreen() {
               Sectores Rápidos:
             </Text>
             <View className="flex-row flex-wrap gap-2 mb-4">
-              {['🏠 Casa', '🏢 Centro', '🌳 El Poblado', '⛰️ Laureles', '🏙️ Bello', '🏬 Envigado', '🏭 Itagüí', '🏔️ Sabaneta'].map((sector) => {
+              {['🏠 Casa', '🏢 Centro', '⛪ Cristo Rey', '🏥 Hospital', '🎓 UTCH', '✈️ Aeropuerto', '🌊 Malecón', '🏘️ Niño Jesús', '🏘️ Yesquita'].map((sector) => {
                 const name = sector.replace(/^[^\w]+/, '').trim();
                 const isSelected = targetDestination?.toLowerCase() === name.toLowerCase();
                 return (
@@ -1049,7 +1120,7 @@ export default function CourierHomeScreen() {
               <TextInput
                 value={destCustomInput}
                 onChangeText={setDestCustomInput}
-                placeholder="Ej: Belén, Calasanz, Robledo..."
+                placeholder="Ej: Cristo Rey, Medrano, Jardín, Kennedy..."
                 placeholderTextColor="#94A3B8"
                 className={`flex-1 border rounded-2xl px-4 py-3 text-sm ${
                   darkMode

@@ -1,6 +1,7 @@
 import { db } from '../../config/database';
 import { CreateBidInput, AcceptBidInput, OrderBid } from '@plataforma/shared';
 import { socketEvents } from '../../sockets/socket.manager';
+import { pushNotificationService } from '../../services/pushNotification.service';
 
 export const biddingService = {
   async submitBid(courierId: string, input: CreateBidInput) {
@@ -76,6 +77,16 @@ export const biddingService = {
       etaMinutes: input.etaMinutes || 10,
       createdAt: newBid.createdAt,
     });
+
+    pushNotificationService
+      .sendToUser(orderRes.rows[0].clientId, {
+        title: '💰 ¡Nueva oferta de conductor!',
+        body: `${courier.fullName} ofrece $${Number(input.bidAmount || 0).toLocaleString('es-CO')} COP`,
+        channelId: 'domy_alerts',
+        ttl: 300,
+        data: { type: 'BID_RECEIVED', orderId: input.orderId, groupKey: `bids_${input.orderId}` },
+      })
+      .catch(() => {});
 
     return newBid;
   },
@@ -187,6 +198,16 @@ export const biddingService = {
         updatedAt: new Date().toISOString(),
       });
 
+      pushNotificationService
+        .sendToUser(bid.courierId, {
+          title: '🎉 ¡Pedido adjudicado!',
+          body: `El cliente aceptó tu tarifa ($${Number(bid.bidAmount || 0).toLocaleString('es-CO')} COP). Dirígete al punto de recogida.`,
+          channelId: 'domy_alerts',
+          ttl: 600,
+          data: { type: 'ORDER_ASSIGNED', orderId: input.orderId, groupKey: `assigned_${input.orderId}` },
+        })
+        .catch(() => {});
+
       return {
         orderId: input.orderId,
         courierId: bid.courierId,
@@ -290,6 +311,16 @@ export const biddingService = {
         newStatus: 'ACCEPTED',
         updatedAt: new Date().toISOString(),
       });
+
+      pushNotificationService
+        .sendToUser(order.clientId, {
+          title: '🛵 ¡Conductor asignado a tu mandado!',
+          body: `${courier.fullName} aceptó tu mandado y ya se dirige al punto.`,
+          channelId: 'domy_alerts',
+          ttl: 600,
+          data: { type: 'ORDER_ASSIGNED', orderId, groupKey: `assigned_${orderId}` },
+        })
+        .catch(() => {});
 
       return {
         orderId,

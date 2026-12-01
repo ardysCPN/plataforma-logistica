@@ -12,4 +12,5 @@ authRouter.post('/login', validate(loginSchema), authController.login);
 authRouter.get('/me', authenticateJWT, authController.me);
 authRouter.patch('/profile/avatar', authenticateJWT, authController.updateAvatar);
 authRouter.put('/profile', authenticateJWT, authController.updateProfile);
+authRouter.post('/push-token', authenticateJWT, authController.savePushToken);
 authRouter.get('/courier/:id', authController.getPublicCourier);

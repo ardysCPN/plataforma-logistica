@@ -25,7 +25,7 @@ import { locationTracker } from '../../services/locationTracker';
 import { soundNotification } from '../../services/soundNotification';
 import { notificationService } from '../../services/notificationService';
 import { routeDeviationService } from '../../services/routeDeviationService';
-import { geocodingService } from '../../services/geocodingService';
+import { geocodingService, DEFAULT_CITY_CENTER } from '../../services/geocodingService';
 import { versionService, VersionCheckResult } from '../../services/versionService';
 import {
   ServiceType,
@@ -54,7 +54,7 @@ export default function ClientHomeScreen() {
   // Estados de solicitud
   const [serviceType, setServiceType] = useState<ServiceType>('DELIVERY');
   const [originAddress, setOriginAddress] = useState('Mi ubicación actual');
-  const [originPoint, setOriginPoint] = useState<GeoPoint>(() => locationTracker.getCachedLocation() || { latitude: 6.2442, longitude: -75.5812 });
+  const [originPoint, setOriginPoint] = useState<GeoPoint>(() => locationTracker.getCachedLocation() || DEFAULT_CITY_CENTER);
   const [intermediateStops, setIntermediateStops] = useState<StopItem[]>([]);
   const [destAddress, setDestAddress] = useState('');
   const [destPoint, setDestPoint] = useState<GeoPoint | null>(null);
@@ -105,9 +105,14 @@ export default function ClientHomeScreen() {
   }>({ visible: false, distanceMeters: 0 });
 
   const lastChatMsgIdRef = useRef<string | null>(null);
+  const chatVisibleRef = useRef<boolean>(false);
   const activeOrderRef = useRef<ServiceOrder | null>(activeOrder);
   const activeRouteCoordsRef = useRef<[number, number][]>([]);
   const consecutiveDeviationsRef = useRef<number>(0);
+
+  useEffect(() => {
+    chatVisibleRef.current = chatVisible;
+  }, [chatVisible]);
 
   useEffect(() => {
     activeOrderRef.current = activeOrder;
@@ -121,13 +126,17 @@ export default function ClientHomeScreen() {
   const handleCaptureGps = async () => {
     setLocatingGps(true);
     try {
-      const granted = await locationTracker.requestPermissions();
+      const granted = await locationTracker.requestPermissions(false);
       if (granted) {
         const loc = await locationTracker.getCurrentLocation();
         if (loc) {
           setUserLocation(loc);
           setOriginPoint(loc);
-          setOriginAddress(`Mi ubicación actual (${loc.latitude.toFixed(4)}, ${loc.longitude.toFixed(4)})`);
+          geocodingService.detectCurrentCity(loc).catch(() => {});
+          geocodingService
+            .reverseGeocode(loc)
+            .then((readable) => setOriginAddress(readable || `Mi ubicación actual`))
+            .catch(() => setOriginAddress(`Mi ubicación actual (${loc.latitude.toFixed(4)}, ${loc.longitude.toFixed(4)})`));
           fetchNearbyCouriers(loc.latitude, loc.longitude);
         }
       } else {
@@ -151,18 +160,25 @@ export default function ClientHomeScreen() {
     if (cached) {
       setOriginPoint(cached);
       setUserLocation(cached);
+      geocodingService.detectCurrentCity(cached).catch(() => {});
       setOriginAddress(`Mi ubicación actual (${cached.latitude.toFixed(4)}, ${cached.longitude.toFixed(4)})`);
       fetchNearbyCouriers(cached.latitude, cached.longitude);
     }
 
-    // Solicitar permiso en segundo plano
-    locationTracker.requestPermissions().then(async (granted) => {
+    // Solicitar permiso de ubicación
+    locationTracker.requestPermissions(false).then(async (granted) => {
       if (granted && isMounted) {
         const loc = await locationTracker.getCurrentLocation();
         if (loc && isMounted) {
           setUserLocation(loc);
           setOriginPoint(loc);
-          setOriginAddress(`Mi ubicación actual (${loc.latitude.toFixed(4)}, ${loc.longitude.toFixed(4)})`);
+          geocodingService.detectCurrentCity(loc).catch(() => {});
+          geocodingService
+            .reverseGeocode(loc)
+            .then((readable) => {
+              if (isMounted && readable) setOriginAddress(readable);
+            })
+            .catch(() => {});
           fetchNearbyCouriers(loc.latitude, loc.longitude);
         }
       }
@@ -287,7 +303,7 @@ export default function ClientHomeScreen() {
         name: c.fullName,
       }));
 
-      if (couriers.length < 3) {
+      if (process.env.EXPO_PUBLIC_SIMULATE_COURIERS === 'true' && couriers.length < 3) {
         const simulatedOffsets = [
           { dLat: 0.0035, dLng: 0.0028, type: 'MOTO', angle: 45 },
           { dLat: -0.0028, dLng: 0.0042, type: 'CAR', angle: 120 },
@@ -350,7 +366,8 @@ export default function ClientHomeScreen() {
           : `${bid.courierName} ofrece $${Number(bid.bidAmount || 0).toLocaleString()} COP (⭐ ${(Number(bid.courierRating) || 5.0).toFixed(1)})`;
 
         setActiveNotification({
-          id: `bid_active`,
+          id: 'bid_active',
+          updatedAt: Date.now(),
           type: 'BID',
           title,
           message,
@@ -358,8 +375,11 @@ export default function ClientHomeScreen() {
 
         notificationService.showSystemNotification({
           title,
+          groupedTitle: (c) => `💰 ¡Tienes ${c} ofertas de conductores!`,
           body: message,
           sound: true,
+          groupKey: `bids_${bid.orderId || activeOrderRef.current?.id || 'active'}`,
+          data: { orderId: bid.orderId, type: 'BID_RECEIVED' },
         });
 
         return next;
@@ -377,7 +397,8 @@ export default function ClientHomeScreen() {
       setIncomingBids([]);
 
       setActiveNotification({
-        id: `assigned_${Date.now()}`,
+        id: `assigned_${payload.orderId}`,
+        updatedAt: Date.now(),
         type: 'STATUS',
         title: '🎉 ¡Conductor Confirmado!',
         message: `${payload.courier.fullName} se dirige al punto de recogida en su ${payload.courier.vehicleType} ${payload.courier.vehiclePlate || ''}.`,
@@ -386,6 +407,8 @@ export default function ClientHomeScreen() {
         title: '🎉 ¡Conductor Confirmado!',
         body: `${payload.courier.fullName} se dirige al punto de recogida.`,
         sound: true,
+        groupKey: `order_status_${payload.orderId}`,
+        data: { orderId: payload.orderId, type: 'ORDER_ASSIGNED' },
       });
     };
 
@@ -393,7 +416,6 @@ export default function ClientHomeScreen() {
       const current = activeOrderRef.current;
       if (current && current.id === data.orderId) {
         setActiveOrder((prev) => (prev ? { ...prev, status: data.newStatus } : null));
-        soundNotification.playChime();
 
         let statusText = 'El estado de tu viaje ha cambiado.';
         if (data.newStatus === 'ARRIVED_AT_ORIGIN') statusText = '📍 ¡El conductor ha llegado al punto de recogida!';
@@ -401,7 +423,8 @@ export default function ClientHomeScreen() {
         else if (data.newStatus === 'IN_TRANSIT') statusText = '🚀 El conductor va en camino hacia la entrega final.';
 
         setActiveNotification({
-          id: `status_${data.newStatus}`,
+          id: `status_${data.orderId}`,
+          updatedAt: Date.now(),
           type: 'STATUS',
           title: '🛵 Actualización del Viaje',
           message: statusText,
@@ -410,6 +433,8 @@ export default function ClientHomeScreen() {
           title: '🛵 Actualización del Viaje',
           body: statusText,
           sound: true,
+          groupKey: `order_status_${data.orderId}`,
+          data: { orderId: data.orderId, status: data.newStatus, type: 'ORDER_STATUS' },
         });
       }
     };
@@ -420,25 +445,27 @@ export default function ClientHomeScreen() {
         if (msg.id && lastChatMsgIdRef.current === msg.id) return;
         lastChatMsgIdRef.current = msg.id || null;
 
-        soundNotification.playMessageTone();
-        setUnreadChatsCount((prev) => prev + 1);
-        if (!chatVisible) {
+        if (!chatVisibleRef.current) {
+          setUnreadChatsCount((prev) => prev + 1);
           setActiveNotification({
-            id: `chat_${Date.now()}`,
+            id: `chat_${msg.orderId}`,
+            updatedAt: Date.now(),
             type: 'CHAT',
             title: `💬 Mensaje de ${msg.senderName || 'Conductor'}`,
             message: msg.content,
             onPress: () => setChatVisible(true),
           });
+          notificationService.showSystemNotification({
+            title: `💬 Mensaje de ${msg.senderName || 'Conductor'}`,
+            groupedTitle: (c) => `💬 ${c} mensajes nuevos de ${msg.senderName || 'Conductor'}`,
+            body: msg.content,
+            sound: true,
+            channelType: 'MESSAGES',
+            soundType: 'MESSAGE',
+            groupKey: `chat_${msg.orderId}`,
+            data: { orderId: msg.orderId, type: 'CHAT' },
+          });
         }
-        notificationService.showSystemNotification({
-          title: `💬 Mensaje de ${msg.senderName || 'Conductor'}`,
-          body: msg.content,
-          sound: true,
-          channelType: 'MESSAGES',
-          soundType: 'MESSAGE',
-          data: { orderId: msg.orderId },
-        });
       }
     };
 
@@ -762,6 +789,10 @@ export default function ClientHomeScreen() {
           nearbyCouriers={nearbyCouriers}
           isSearching={activeOrder?.status === 'SEARCHING'}
           darkMode={darkMode}
+          navigationMode={Boolean(
+            activeOrder &&
+              ['ACCEPTED', 'ARRIVED_AT_ORIGIN', 'PICKED_UP', 'IN_TRANSIT'].includes(activeOrder.status)
+          )}
           onRouteCalculated={(coords) => setActiveRouteCoords(coords)}
           onMapClick={async (point) => {
             if (!activeOrder) {

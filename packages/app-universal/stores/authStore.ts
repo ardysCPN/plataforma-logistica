@@ -4,6 +4,8 @@ import { api, setAuthToken } from '../services/api';
 import { connectSocket, disconnectSocket } from '../services/socket';
 import { appStorage } from '../services/storage';
 import { versionService } from '../services/versionService';
+import { notificationService } from '../services/notificationService';
+import { locationTracker } from '../services/locationTracker';
 
 interface AuthState {
   user: User | null;
@@ -41,6 +43,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   initializeAuth: async () => {
     try {
+      await appStorage.hydrate();
       const token = appStorage.getItem('auth_token');
       const user = appStorage.getJSON<User>('auth_user');
       const courierProfile = appStorage.getJSON<CourierProfile>('courier_profile');
@@ -49,8 +52,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         setAuthToken(token);
         connectSocket(token);
         set({ token, user, courierProfile, isInitialized: true });
-        // Refrescar perfil en segundo plano
+        // Refrescar perfil y registrar token push en segundo plano
         get().loadProfile().catch(() => {});
+        notificationService.registerPushToken().catch(() => {});
       } else {
         set({ isInitialized: true });
       }
@@ -71,6 +75,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       appStorage.setJSON('auth_user', user);
 
       set({ user, token, isLoading: false, isInitialized: true });
+      notificationService.registerPushToken().catch(() => {});
       if (user.role === 'COURIER') {
         await get().loadProfile();
       }
@@ -163,11 +168,14 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   logout: () => {
     versionService.resetSessionDismissal();
+    notificationService.clearPushToken().catch(() => {});
+    locationTracker.stopTracking(true).catch(() => {});
     setAuthToken(null);
     disconnectSocket();
     appStorage.removeItem('auth_token');
     appStorage.removeItem('auth_user');
     appStorage.removeItem('courier_profile');
+    appStorage.removeItem('active_order_ids');
     set({ user: null, courierProfile: null, token: null });
   },
 

@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { db } from '../../config/database';
 import { CreateOrderInput, ServiceOrder, OrderStatus } from '@plataforma/shared';
 import { socketEvents } from '../../sockets/socket.manager';
+import { pushNotificationService } from '../../services/pushNotification.service';
 
 export const orderService = {
   async createOrder(clientId: string, input: CreateOrderInput) {
@@ -81,6 +82,17 @@ export const orderService = {
       createdAt: new Date().toISOString(),
     });
 
+    // Notificación Push nativa en segundo plano a conductores cercanos (con TTL corto)
+    pushNotificationService
+      .sendNewOrderToNearbyCouriers({
+        id: createdOrder.id,
+        serviceType: createdOrder.serviceType,
+        originAddress: createdOrder.originAddress,
+        originPoint: createdOrder.originPoint,
+        offeredPrice: createdOrder.offeredPrice,
+      })
+      .catch(() => {});
+
     return createdOrder;
   },
 
@@ -131,6 +143,24 @@ export const orderService = {
       order.clientId,
       courierId
     );
+
+    const statusMessages: Partial<Record<OrderStatus, string>> = {
+      ARRIVED_AT_ORIGIN: '📍 Tu conductor llegó al punto de recogida.',
+      PURCHASING: '🛒 Tu conductor está realizando la compra del mandado.',
+      PICKED_UP: '📦 Tu pedido o pasajero ya fue recogido.',
+      IN_TRANSIT: '🚀 Tu conductor va en camino al destino final.',
+    };
+    if (statusMessages[newStatus]) {
+      pushNotificationService
+        .sendToUser(order.clientId, {
+          title: '🛵 Actualización de tu servicio',
+          body: statusMessages[newStatus]!,
+          channelId: 'domy_alerts',
+          ttl: 900,
+          data: { type: 'ORDER_STATUS', orderId, status: newStatus, groupKey: `order_status_${orderId}` },
+        })
+        .catch(() => {});
+    }
 
     return { orderId, newStatus, updatedAt };
   },
@@ -237,6 +267,15 @@ export const orderService = {
       courierId
     );
     socketEvents.emitOrderCompleted(orderId, result, result.clientId, courierId);
+    pushNotificationService
+      .sendToUser(result.clientId, {
+        title: '🏁 ¡Servicio Completado!',
+        body: 'Tu servicio ha finalizado con éxito. ¡Gracias por usar DOMY!',
+        channelId: 'domy_alerts',
+        ttl: 1800,
+        data: { type: 'ORDER_COMPLETED', orderId, groupKey: `order_status_${orderId}` },
+      })
+      .catch(() => {});
 
     return result;
   },
@@ -376,7 +415,7 @@ export const orderService = {
        FROM courier_profiles cp
        JOIN users u ON cp.user_id = u.id
        WHERE cp.current_location IS NOT NULL
-         AND cp.is_online = TRUE
+         AND (cp.is_online = TRUE OR cp.last_ping_at > NOW() - INTERVAL '3 minutes')
        ORDER BY "distanceMeters" ASC
        LIMIT 20`,
       [longitude, latitude]
@@ -782,6 +821,7 @@ export const orderService = {
       `UPDATE courier_profiles
        SET current_location = ST_SetSRID(ST_MakePoint($1, $2), 4326),
            current_bearing = $3,
+           is_online = TRUE,
            last_ping_at = NOW()
        WHERE user_id = $4`,
       [coords.longitude, coords.latitude, coords.bearing || 0, courierUserId]

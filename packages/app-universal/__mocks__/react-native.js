@@ -3,4 +3,11 @@ module.exports = {
     OS: 'web',
     select: (objs) => objs.web || objs.default,
   },
+  AppState: {
+    currentState: 'active',
+    addEventListener: () => ({ remove: () => {} }),
+  },
+  Vibration: {
+    vibrate: () => {},
+  },
 };

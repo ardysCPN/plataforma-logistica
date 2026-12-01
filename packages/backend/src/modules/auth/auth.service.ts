@@ -263,6 +263,13 @@ export const authService = {
     return this.getMe(user.id);
   },
 
+  async savePushToken(userId: string, pushToken: string | null) {
+    await db.query(
+      `UPDATE users SET expo_push_token = $1, updated_at = NOW() WHERE id = $2`,
+      [pushToken, userId]
+    );
+  },
+
   async getPublicCourier(courierId: string) {
     const res = await db.query(
       `SELECT u.id, u.full_name as "fullName", u.rating_avg as "ratingAvg", u.rating_count as "ratingCount",

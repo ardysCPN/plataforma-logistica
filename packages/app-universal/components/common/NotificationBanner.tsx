@@ -8,6 +8,10 @@ export interface BannerNotification {
   message: string;
   onPress?: () => void;
   data?: any;
+  /**
+   * Clave opcional para actualizar el contenido del banner sin re-animar ni parpadear.
+   */
+  updatedAt?: number;
 }
 
 interface NotificationBannerProps {
@@ -19,61 +23,105 @@ export const NotificationBanner: React.FC<NotificationBannerProps> = ({
   notification,
   onDismiss,
 }) => {
-  const translateY = useRef(new Animated.Value(-100)).current;
+  const translateY = useRef(new Animated.Value(-110)).current;
   const opacity = useRef(new Animated.Value(0)).current;
   const isVisibleRef = useRef(false);
+  const activeIdRef = useRef<string | null>(null);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeAnimRef = useRef<Animated.CompositeAnimation | null>(null);
 
-  useEffect(() => {
-    if (notification) {
-      if (!isVisibleRef.current) {
-        isVisibleRef.current = true;
-        Animated.parallel([
-          Animated.spring(translateY, {
-            toValue: 0,
-            useNativeDriver: true,
-            bounciness: 4,
-          }),
-          Animated.timing(opacity, {
-            toValue: 1,
-            duration: 200,
-            useNativeDriver: true,
-          }),
-        ]).start();
-      } else {
-        // Ya está visible: solo asegurar posición fija sin re-animar bruscamente desde arriba
-        translateY.setValue(0);
-        opacity.setValue(1);
-      }
-
-      const timer = setTimeout(() => {
-        handleClose();
-      }, 5000);
-
-      return () => clearTimeout(timer);
-    } else {
-      isVisibleRef.current = false;
-      translateY.setValue(-100);
-      opacity.setValue(0);
+  const clearCloseTimer = () => {
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
     }
-  }, [notification?.id]);
+  };
 
-  const handleClose = () => {
-    Animated.parallel([
+  const handleClose = (expectedId?: string) => {
+    clearCloseTimer();
+    const closingId = expectedId ?? activeIdRef.current;
+
+    if (activeAnimRef.current) {
+      activeAnimRef.current.stop();
+      activeAnimRef.current = null;
+    }
+
+    const anim = Animated.parallel([
       Animated.timing(translateY, {
-        toValue: -100,
-        duration: 200,
+        toValue: -110,
+        duration: 180,
         useNativeDriver: true,
       }),
       Animated.timing(opacity, {
         toValue: 0,
-        duration: 180,
+        duration: 160,
         useNativeDriver: true,
       }),
-    ]).start(() => {
-      isVisibleRef.current = false;
-      onDismiss();
+    ]);
+
+    activeAnimRef.current = anim;
+    anim.start(({ finished }) => {
+      activeAnimRef.current = null;
+      // Solo desmontar si la animación terminó y no llegó una notificación más nueva en el interín
+      if (finished && (!closingId || activeIdRef.current === closingId)) {
+        isVisibleRef.current = false;
+        activeIdRef.current = null;
+        onDismiss();
+      }
     });
   };
+
+  useEffect(() => {
+    clearCloseTimer();
+
+    if (notification) {
+      const currentKey = `${notification.id}_${notification.updatedAt || ''}`;
+      activeIdRef.current = currentKey;
+
+      // Cancelar cualquier animación de cierre en progreso para evitar parpadeo
+      if (activeAnimRef.current) {
+        activeAnimRef.current.stop();
+        activeAnimRef.current = null;
+      }
+
+      if (!isVisibleRef.current) {
+        isVisibleRef.current = true;
+        const enterAnim = Animated.parallel([
+          Animated.spring(translateY, {
+            toValue: 0,
+            useNativeDriver: true,
+            bounciness: 3,
+          }),
+          Animated.timing(opacity, {
+            toValue: 1,
+            duration: 180,
+            useNativeDriver: true,
+          }),
+        ]);
+        activeAnimRef.current = enterAnim;
+        enterAnim.start(() => {
+          activeAnimRef.current = null;
+        });
+      } else {
+        // Ya está visible: mantener fijo en pantalla y solo actualizar el texto suavemente sin parpadeo
+        translateY.setValue(0);
+        opacity.setValue(1);
+      }
+
+      closeTimerRef.current = setTimeout(() => {
+        handleClose(currentKey);
+      }, 4500);
+
+      return () => {
+        clearCloseTimer();
+      };
+    } else {
+      isVisibleRef.current = false;
+      activeIdRef.current = null;
+      translateY.setValue(-110);
+      opacity.setValue(0);
+    }
+  }, [notification?.id, notification?.updatedAt, notification?.title, notification?.message]);
 
   if (!notification) return null;
 
@@ -103,12 +151,11 @@ export const NotificationBanner: React.FC<NotificationBannerProps> = ({
       }}
     >
       <TouchableOpacity
-        activeOpacity={0.9}
+        activeOpacity={0.92}
         onPress={() => {
-          if (notification.onPress) {
-            notification.onPress();
-          }
+          const cb = notification.onPress;
           handleClose();
+          if (cb) cb();
         }}
         className="bg-slate-900/95 backdrop-blur-md border border-slate-700/80 rounded-2xl p-4 shadow-2xl flex-row items-center gap-3"
       >

@@ -176,6 +176,9 @@ CREATE INDEX IF NOT EXISTS idx_bids_order_courier ON order_bids (order_id, couri
 ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT;
 ALTER TABLE courier_profiles ADD COLUMN IF NOT EXISTS vehicle_model VARCHAR(60);
 ALTER TABLE courier_profiles ADD COLUMN IF NOT EXISTS vehicle_color VARCHAR(40);
+
+-- 12. Columnas de Versión 1.0.10: Notificaciones Push Nativas en Segundo Plano (Expo Push / FCM)
+ALTER TABLE users ADD COLUMN IF NOT EXISTS expo_push_token TEXT;
 `;
 
 /**

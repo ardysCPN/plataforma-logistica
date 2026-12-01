@@ -86,8 +86,9 @@ export const ChatModal: React.FC<ChatModalProps> = ({
       }
     };
 
-    const handleTyping = (data: { orderId: string; userId: string; isTyping: boolean }) => {
-      if (data.orderId === orderId && data.userId !== currentUserId) {
+    const handleTyping = (data: { orderId: string; senderId?: string; userId?: string; isTyping: boolean }) => {
+      const typingSenderId = data.senderId || data.userId;
+      if (data.orderId === orderId && typingSenderId && typingSenderId !== currentUserId) {
         setCounterpartTyping(Boolean(data.isTyping));
       }
     };

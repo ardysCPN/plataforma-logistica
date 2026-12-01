@@ -3,7 +3,7 @@
     "name": "DOMY",
     "slug": "domy-app",
     "owner": "ardyscpn",
-    "version": "1.0.9",
+    "version": "1.0.10",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -32,7 +32,7 @@
       }
     },
     "android": {
-      "versionCode": 11,
+      "versionCode": 12,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#0F172A"
@@ -47,6 +47,7 @@
         "FOREGROUND_SERVICE",
         "FOREGROUND_SERVICE_LOCATION",
         "POST_NOTIFICATIONS",
+        "WAKE_LOCK",
         "CALL_PHONE",
         "VIBRATE",
         "CAMERA",
@@ -63,7 +64,9 @@
       [
         "expo-location",
         {
-          "locationAlwaysAndWhenInUsePermission": "Permite a la plataforma rastrear tu posición durante las entregas en segundo plano."
+          "locationAlwaysAndWhenInUsePermission": "Permite a la plataforma rastrear tu posición durante las entregas en segundo plano.",
+          "isAndroidBackgroundLocationEnabled": true,
+          "isAndroidForegroundServiceEnabled": true
         }
       ],
       [

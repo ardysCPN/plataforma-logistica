@@ -1,78 +1,154 @@
-import * as Location from 'expo-location';
-import * as TaskManager from 'expo-task-manager';
 import { Platform } from 'react-native';
 import { getSocket } from './socket';
 import { appStorage } from './storage';
 import { api } from './api';
 import { SOCKET_EVENTS } from '@plataforma/shared';
 
+let Location: any = null;
+let TaskManager: any = null;
+if (Platform.OS !== 'web') {
+  try {
+    Location = require('expo-location');
+    TaskManager = require('expo-task-manager');
+  } catch {
+    Location = null;
+    TaskManager = null;
+  }
+}
+
 export const LOCATION_TASK_NAME = 'background-location-task';
 
+export interface LiveLocationPoint {
+  latitude: number;
+  longitude: number;
+  bearing: number;
+  speed: number;
+}
+
+type LocationListener = (loc: LiveLocationPoint) => void;
+
 let activeOrdersList: string[] = [];
+const locationListeners = new Set<LocationListener>();
+let lastHttpHeartbeatAt = 0;
+
+const notifyLocationListeners = (point: LiveLocationPoint) => {
+  locationListeners.forEach((cb) => {
+    try {
+      cb(point);
+    } catch {
+      // No interrumpir otros suscriptores
+    }
+  });
+};
+
+const sendCourierLocationUpdate = async (coords: LiveLocationPoint) => {
+  appStorage.setJSON('last_known_location', {
+    latitude: coords.latitude,
+    longitude: coords.longitude,
+  });
+
+  notifyLocationListeners(coords);
+
+  const storedOrders = await appStorage.getJSONAsync<string[]>('active_order_ids');
+  const activeOrderIds =
+    Array.isArray(storedOrders) && storedOrders.length > 0 ? storedOrders : activeOrdersList;
+
+  const payload = {
+    ...coords,
+    activeOrderIds,
+  };
+
+  // 1. Enviar vía Socket en tiempo real si está conectado
+  let sentViaSocket = false;
+  try {
+    const socket = getSocket();
+    if (socket && socket.connected) {
+      socket.emit(SOCKET_EVENTS.LOCATION_UPDATE, payload);
+      sentViaSocket = true;
+    }
+  } catch {
+    sentViaSocket = false;
+  }
+
+  // 2. Puente HTTP de respaldo: siempre si el socket está dormido/en segundo plano,
+  //    o cada 10s como latido de persistencia en BD cuando está conectado por socket.
+  const now = Date.now();
+  const shouldPostHttp = !sentViaSocket || now - lastHttpHeartbeatAt >= 10000;
+  if (shouldPostHttp) {
+    const token = await appStorage.getItemAsync('auth_token');
+    if (token) {
+      lastHttpHeartbeatAt = now;
+      api
+        .post('/api/orders/courier/location', payload, {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+        .catch(() => {});
+    }
+  }
+};
 
 export const setActiveOrdersForTracker = (orderIds: string[]) => {
   activeOrdersList = orderIds;
   appStorage.setJSON('active_order_ids', orderIds);
 };
 
-// Definir la tarea en segundo plano solo si TaskManager está disponible
-if (Platform.OS !== 'web') {
-  TaskManager.defineTask(LOCATION_TASK_NAME, async ({ data, error }) => {
-    if (error) {
-      console.warn('Error en tarea de ubicación en segundo plano:', error);
-      return;
-    }
-    if (data) {
-      const { locations } = data as { locations: Location.LocationObject[] };
-      const location = locations[0];
-      if (location) {
-        const coords = {
-          latitude: location.coords.latitude,
-          longitude: location.coords.longitude,
-          bearing: location.coords.heading || 0,
-          speed: location.coords.speed || 0,
-        };
-        appStorage.setJSON('last_known_location', { latitude: coords.latitude, longitude: coords.longitude });
-
-        const activeOrderIds = appStorage.getJSON<string[]>('active_order_ids') || activeOrdersList;
-
-        // 1. Enviar vía Socket en tiempo real si está conectado
-        const socket = getSocket();
-        if (socket && socket.connected) {
-          socket.emit(SOCKET_EVENTS.LOCATION_UPDATE, {
-            ...coords,
-            activeOrderIds,
-          });
-        }
-
-        // 2. Puente HTTP de respaldo para cuando el socket esté en reposo por pantalla bloqueada en Android
-        const token = appStorage.getItem('auth_token');
-        if (token) {
-          api
-            .post('/api/orders/courier/location', {
-              ...coords,
-              activeOrderIds,
-            })
-            .catch(() => {});
+// Definir la tarea en segundo plano a nivel global (importada desde app/_layout.tsx)
+if (Platform.OS !== 'web' && TaskManager) {
+  try {
+    TaskManager.defineTask(LOCATION_TASK_NAME, async ({ data, error }: any) => {
+      if (error) {
+        console.warn('Error en tarea de ubicación en segundo plano:', error);
+        return;
+      }
+      if (data) {
+        const { locations } = data as { locations: any[] };
+        const location = locations?.[locations.length - 1] || locations?.[0];
+        if (location) {
+          const coords: LiveLocationPoint = {
+            latitude: location.coords.latitude,
+            longitude: location.coords.longitude,
+            bearing: typeof location.coords.heading === 'number' && location.coords.heading >= 0 ? location.coords.heading : 0,
+            speed: typeof location.coords.speed === 'number' && location.coords.speed >= 0 ? location.coords.speed : 0,
+          };
+          await sendCourierLocationUpdate(coords);
         }
       }
-    }
-  });
+    });
+  } catch (err) {
+    console.warn('TaskManager.defineTask no disponible en este entorno:', err);
+  }
 }
 
 let webWatchId: number | null = null;
 let webPollInterval: ReturnType<typeof setInterval> | null = null;
-let nativeWatchSubscription: Location.LocationSubscription | null = null;
+let nativeWatchSubscription: { remove: () => void } | null = null;
 
 export const locationTracker = {
   getCachedLocation(): { latitude: number; longitude: number } | null {
     return appStorage.getJSON<{ latitude: number; longitude: number }>('last_known_location');
   },
 
-  async requestPermissions(): Promise<boolean> {
+  subscribeLocation(listener: LocationListener): () => void {
+    locationListeners.add(listener);
+    return () => {
+      locationListeners.delete(listener);
+    };
+  },
+
+  async hasBackgroundPermission(): Promise<boolean> {
+    if (Platform.OS === 'web') return true;
+    if (!Location) return false;
+    try {
+      const { status } = await Location.getBackgroundPermissionsAsync();
+      return status === 'granted';
+    } catch {
+      return false;
+    }
+  },
+
+  async requestPermissions(requestBackground = true): Promise<boolean> {
     if (Platform.OS === 'web') {
       if (typeof navigator !== 'undefined' && 'geolocation' in navigator) {
-        // Si el navegador soporta permissions API, verificar si ya está concedido
         if (navigator.permissions && navigator.permissions.query) {
           try {
             const status = await navigator.permissions.query({ name: 'geolocation' as PermissionName });
@@ -94,7 +170,6 @@ export const locationTracker = {
               resolve(true);
             },
             () => {
-              // Intento con menor precisión si alta precisión falla
               navigator.geolocation.getCurrentPosition(
                 (pos) => {
                   const loc = { latitude: pos.coords.latitude, longitude: pos.coords.longitude };
@@ -116,17 +191,22 @@ export const locationTracker = {
       return false;
     }
 
+    if (!Location) return false;
     try {
       const { status: foregroundStatus } = await Location.requestForegroundPermissionsAsync();
       if (foregroundStatus !== 'granted') return false;
 
       appStorage.setItem('gps_permission_granted', 'true');
 
-      // Intentar solicitar permiso en segundo plano (para conductores), sin bloquear si solo otorgan primer plano
-      try {
-        await Location.requestBackgroundPermissionsAsync();
-      } catch {
-        // En Android 11+ el permiso de segundo plano es opcional
+      if (requestBackground) {
+        try {
+          const { status: bgStatus } = await Location.getBackgroundPermissionsAsync();
+          if (bgStatus !== 'granted') {
+            await Location.requestBackgroundPermissionsAsync();
+          }
+        } catch {
+          // En Android 11+ el permiso "Todo el tiempo" puede requerir ajuste manual
+        }
       }
 
       return true;
@@ -135,28 +215,33 @@ export const locationTracker = {
     }
   },
 
-  async getCurrentLocation(): Promise<{ latitude: number; longitude: number } | null> {
+  async getCurrentLocation(): Promise<{ latitude: number; longitude: number; bearing?: number } | null> {
     if (Platform.OS === 'web') {
       if (typeof navigator !== 'undefined' && 'geolocation' in navigator) {
         return new Promise((resolve) => {
           navigator.geolocation.getCurrentPosition(
             (pos) => {
-              const loc = { latitude: pos.coords.latitude, longitude: pos.coords.longitude };
-              appStorage.setJSON('last_known_location', loc);
+              const loc = {
+                latitude: pos.coords.latitude,
+                longitude: pos.coords.longitude,
+                bearing: pos.coords.heading || 0,
+              };
+              appStorage.setJSON('last_known_location', { latitude: loc.latitude, longitude: loc.longitude });
               resolve(loc);
             },
             () => {
-              // Intento fallback con baja precisión / caché
               navigator.geolocation.getCurrentPosition(
                 (pos) => {
-                  const loc = { latitude: pos.coords.latitude, longitude: pos.coords.longitude };
-                  appStorage.setJSON('last_known_location', loc);
+                  const loc = {
+                    latitude: pos.coords.latitude,
+                    longitude: pos.coords.longitude,
+                    bearing: pos.coords.heading || 0,
+                  };
+                  appStorage.setJSON('last_known_location', { latitude: loc.latitude, longitude: loc.longitude });
                   resolve(loc);
                 },
                 () => {
-                  // Fallback a ubicación en caché si falla la red
-                  const cached = locationTracker.getCachedLocation();
-                  resolve(cached);
+                  resolve(locationTracker.getCachedLocation());
                 },
                 { enableHighAccuracy: false, timeout: 8000, maximumAge: 120000 }
               );
@@ -168,10 +253,15 @@ export const locationTracker = {
       return locationTracker.getCachedLocation();
     }
 
+    if (!Location) return locationTracker.getCachedLocation();
     try {
-      const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
-      const coords = { latitude: loc.coords.latitude, longitude: loc.coords.longitude };
-      appStorage.setJSON('last_known_location', coords);
+      const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+      const coords = {
+        latitude: loc.coords.latitude,
+        longitude: loc.coords.longitude,
+        bearing: typeof loc.coords.heading === 'number' && loc.coords.heading >= 0 ? loc.coords.heading : 0,
+      };
+      appStorage.setJSON('last_known_location', { latitude: coords.latitude, longitude: coords.longitude });
       return coords;
     } catch {
       return locationTracker.getCachedLocation();
@@ -194,21 +284,12 @@ export const locationTracker = {
         }
 
         const emitPosition = (pos: GeolocationPosition) => {
-          const socket = getSocket();
-          const coords = {
+          sendCourierLocationUpdate({
             latitude: pos.coords.latitude,
             longitude: pos.coords.longitude,
-            bearing: pos.coords.heading || 0,
-            speed: pos.coords.speed || 0,
-            activeOrderIds: activeOrdersList,
-          };
-          if (socket && socket.connected) {
-            socket.emit(SOCKET_EVENTS.LOCATION_UPDATE, coords);
-          }
-          const token = appStorage.getItem('auth_token');
-          if (token) {
-            api.post('/api/orders/courier/location', coords).catch(() => {});
-          }
+            bearing: typeof pos.coords.heading === 'number' && pos.coords.heading >= 0 ? pos.coords.heading : 0,
+            speed: typeof pos.coords.speed === 'number' && pos.coords.speed >= 0 ? pos.coords.speed : 0,
+          }).catch(() => {});
         };
 
         webWatchId = navigator.geolocation.watchPosition(
@@ -217,32 +298,35 @@ export const locationTracker = {
           { enableHighAccuracy: true, maximumAge: 2500, timeout: 8000 }
         );
 
-        // Sondeo activo periódico cada 3 segundos por si el navegador pausa watchPosition durante llamadas o tabs en fondo
         webPollInterval = setInterval(() => {
           navigator.geolocation.getCurrentPosition(
             emitPosition,
             () => {},
             { enableHighAccuracy: true, maximumAge: 2500, timeout: 5000 }
           );
-        }, 3000);
+        }, 4000);
       }
       return;
     }
 
+    if (!Location) return;
     try {
       const hasStarted = await Location.hasStartedLocationUpdatesAsync(LOCATION_TASK_NAME);
       if (!hasStarted) {
         await Location.startLocationUpdatesAsync(LOCATION_TASK_NAME, {
-          accuracy: Location.Accuracy.High,
-          timeInterval: 3000, // Cada 3 segundos
-          distanceInterval: 2, // Cada 2 metros para máxima fluidez en trayecto
+          accuracy: Location.Accuracy.BestForNavigation,
+          timeInterval: 3000,
+          distanceInterval: 3,
           deferredUpdatesInterval: 3000,
-          deferredUpdatesDistance: 2,
+          deferredUpdatesDistance: 3,
+          pausesUpdatesAutomatically: false,
+          activityType: Location.ActivityType?.AutomotiveNavigation,
           showsBackgroundLocationIndicator: true,
           foregroundService: {
             notificationTitle: '⚡ DOMY Conductor Activo',
-            notificationBody: 'Transmitiendo posición GPS de entrega en tiempo real',
+            notificationBody: 'GPS activo en segundo plano para entregas y pedidos cercanos',
             notificationColor: '#FF6B00',
+            killServiceOnDestroy: false,
           },
         });
       }
@@ -251,23 +335,20 @@ export const locationTracker = {
       try {
         if (!nativeWatchSubscription) {
           nativeWatchSubscription = await Location.watchPositionAsync(
-            { accuracy: Location.Accuracy.High, timeInterval: 3000, distanceInterval: 2 },
-            (location) => {
-              const coords = {
+            { accuracy: Location.Accuracy.High, timeInterval: 3000, distanceInterval: 3 },
+            (location: any) => {
+              sendCourierLocationUpdate({
                 latitude: location.coords.latitude,
                 longitude: location.coords.longitude,
-                bearing: location.coords.heading || 0,
-                speed: location.coords.speed || 0,
-                activeOrderIds: activeOrdersList,
-              };
-              const socket = getSocket();
-              if (socket && socket.connected) {
-                socket.emit(SOCKET_EVENTS.LOCATION_UPDATE, coords);
-              }
-              const token = appStorage.getItem('auth_token');
-              if (token) {
-                api.post('/api/orders/courier/location', coords).catch(() => {});
-              }
+                bearing:
+                  typeof location.coords.heading === 'number' && location.coords.heading >= 0
+                    ? location.coords.heading
+                    : 0,
+                speed:
+                  typeof location.coords.speed === 'number' && location.coords.speed >= 0
+                    ? location.coords.speed
+                    : 0,
+              }).catch(() => {});
             }
           );
         }
@@ -295,7 +376,7 @@ export const locationTracker = {
       nativeWatchSubscription = null;
     }
 
-    if (force) {
+    if (force && Location) {
       try {
         const hasStarted = await Location.hasStartedLocationUpdatesAsync(LOCATION_TASK_NAME);
         if (hasStarted) {
