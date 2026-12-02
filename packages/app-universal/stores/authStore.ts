@@ -167,6 +167,11 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   logout: () => {
+    const currentUser = get().user;
+    if (currentUser?.role === 'COURIER') {
+      api.patch('/api/orders/courier/availability', { isOnline: false }).catch(() => {});
+      appStorage.setItem('courier_is_online', 'false');
+    }
     versionService.resetSessionDismissal();
     notificationService.clearPushToken().catch(() => {});
     locationTracker.stopTracking(true).catch(() => {});

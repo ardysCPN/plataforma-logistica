@@ -15,11 +15,16 @@ export const SOCKET_EVENTS = {
   ORDER_CANCELLED: 'order:cancelled',
   ORDER_TAKEN: 'order:taken',
 
-  // Subasta y Ofertas
+  // Subasta y Ofertas (Negociación Bidireccional en Vivo)
   BID_SUBMIT: 'bid:submit',
   BID_RECEIVED: 'bid:received',
+  BID_COUNTER_CLIENT: 'bid:counter_client',
   BID_ACCEPT: 'bid:accept',
   BID_REJECTED: 'bid:rejected',
+
+  // Disponibilidad de Conductores
+  COURIER_AVAILABILITY: 'courier:availability',
+  COURIER_AVAILABILITY_UPDATED: 'courier:availability_updated',
 
   // Ubicación GPS en Vivo
   LOCATION_UPDATE: 'location:update',
@@ -42,6 +47,12 @@ export interface SocketOrderNewAvailablePayload {
   descriptionNotes?: string | null;
   estimatedPurchaseCost?: number;
   createdAt: string;
+  myBid?: {
+    bidId: string;
+    bidAmount: number;
+    lastOfferedBy: 'COURIER' | 'CLIENT';
+    updatedAt?: string;
+  } | null;
 }
 
 export interface SocketCorridorAlertPayload {
@@ -74,7 +85,21 @@ export interface SocketBidReceivedPayload {
   vehicleColor?: string | null;
   bidAmount: number;
   etaMinutes?: number | null;
+  lastOfferedBy?: 'COURIER' | 'CLIENT';
+  isUpdate?: boolean;
   createdAt: string;
+  updatedAt?: string;
+}
+
+export interface SocketBidCounterClientPayload {
+  bidId: string;
+  orderId: string;
+  courierId: string;
+  clientId: string;
+  clientName: string;
+  counterAmount: number;
+  previousAmount?: number;
+  updatedAt: string;
 }
 
 export interface SocketBidAcceptPayload {

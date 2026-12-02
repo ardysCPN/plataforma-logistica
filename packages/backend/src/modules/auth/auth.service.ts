@@ -131,6 +131,11 @@ export const authService = {
     }
 
     const { password_hash, ...user } = row;
+    if (user.role === 'COURIER') {
+      await db
+        .query(`UPDATE courier_profiles SET is_online = TRUE, last_ping_at = NOW() WHERE user_id = $1`, [user.id])
+        .catch(() => {});
+    }
     const token = jwt.sign(
       { id: user.id, role: user.role, status: user.status },
       env.JWT_SECRET,

@@ -415,7 +415,7 @@ export const orderService = {
        FROM courier_profiles cp
        JOIN users u ON cp.user_id = u.id
        WHERE cp.current_location IS NOT NULL
-         AND (cp.is_online = TRUE OR cp.last_ping_at > NOW() - INTERVAL '3 minutes')
+         AND cp.is_online = TRUE
        ORDER BY "distanceMeters" ASC
        LIMIT 20`,
       [longitude, latitude]
@@ -435,19 +435,27 @@ export const orderService = {
     }));
   },
 
-  async getAvailableOrders() {
+  async getAvailableOrders(courierId?: string) {
     const res = await db.query(
-      `SELECT id as "orderId", service_type as "serviceType", status,
-              origin_address as "originAddress",
-              ST_Y(origin_point::geometry) as "originLat", ST_X(origin_point::geometry) as "originLng",
-              destination_address as "destinationAddress",
-              ST_Y(destination_point::geometry) as "destLat", ST_X(destination_point::geometry) as "destLng",
-              description_notes as "descriptionNotes", estimated_purchase_cost as "estimatedPurchaseCost",
-              offered_price as "offeredPrice", created_at as "createdAt"
-       FROM service_orders
-       WHERE status = 'SEARCHING'
-       ORDER BY created_at DESC
-       LIMIT 30`
+      `SELECT so.id as "orderId", so.service_type as "serviceType", so.status,
+              so.origin_address as "originAddress",
+              ST_Y(so.origin_point::geometry) as "originLat", ST_X(so.origin_point::geometry) as "originLng",
+              so.destination_address as "destinationAddress",
+              ST_Y(so.destination_point::geometry) as "destLat", ST_X(so.destination_point::geometry) as "destLng",
+              so.description_notes as "descriptionNotes", so.estimated_purchase_cost as "estimatedPurchaseCost",
+              so.offered_price as "offeredPrice", so.created_at as "createdAt",
+              ob.id as "myBidId", ob.bid_amount as "myBidAmount",
+              COALESCE(ob.last_offered_by, 'COURIER') as "myBidLastOfferedBy",
+              ob.updated_at as "myBidUpdatedAt"
+       FROM service_orders so
+       LEFT JOIN order_bids ob
+         ON ob.order_id = so.id
+         AND ob.courier_id = $1::uuid
+         AND ob.status = 'PENDING'
+       WHERE so.status = 'SEARCHING'
+       ORDER BY so.created_at DESC
+       LIMIT 30`,
+      [courierId || null]
     );
 
     return res.rows.map((row: any) => ({
@@ -461,7 +469,32 @@ export const orderService = {
       descriptionNotes: row.descriptionNotes,
       estimatedPurchaseCost: Number(row.estimatedPurchaseCost || 0),
       createdAt: row.createdAt,
+      myBid: row.myBidId
+        ? {
+            bidId: row.myBidId,
+            bidAmount: Number(row.myBidAmount),
+            lastOfferedBy: row.myBidLastOfferedBy || 'COURIER',
+            updatedAt: row.myBidUpdatedAt || row.createdAt,
+          }
+        : null,
     }));
+  },
+
+  async getCourierAvailability(courierId: string) {
+    const res = await db.query<{ isOnline: boolean }>(
+      `SELECT is_online as "isOnline" FROM courier_profiles WHERE user_id = $1`,
+      [courierId]
+    );
+    return { isOnline: res.rows[0]?.isOnline ?? false };
+  },
+
+  async setCourierAvailability(courierId: string, isOnline: boolean) {
+    await db.query(
+      `UPDATE courier_profiles SET is_online = $1, last_ping_at = NOW() WHERE user_id = $2`,
+      [isOnline, courierId]
+    );
+    await socketEvents.syncCourierAvailability(courierId, isOnline);
+    return { isOnline };
   },
 
   async getActiveOrderForUser(userId: string, role: string) {
@@ -506,24 +539,36 @@ export const orderService = {
       let bids: any[] = [];
       if (r.status === 'SEARCHING') {
         const bidsRes = await db.query(
-          `SELECT ob.id as "bidId", ob.courier_id as "courierId", ob.bid_amount as "bidAmount",
-                  ob.eta_minutes as "etaMinutes", u.full_name as "courierName",
-                  u.rating_avg as "courierRating", cp.vehicle_type as "vehicleType", cp.vehicle_plate as "vehiclePlate"
+          `SELECT ob.id as "bidId", ob.order_id as "orderId", ob.courier_id as "courierId",
+                  ob.bid_amount as "bidAmount", ob.eta_minutes as "etaMinutes",
+                  COALESCE(ob.last_offered_by, 'COURIER') as "lastOfferedBy",
+                  ob.created_at as "createdAt", ob.updated_at as "updatedAt",
+                  u.full_name as "courierName", u.rating_avg as "courierRating", u.avatar_url as "courierAvatarUrl",
+                  cp.vehicle_type as "vehicleType", cp.vehicle_plate as "vehiclePlate",
+                  cp.vehicle_model as "vehicleModel", cp.vehicle_color as "vehicleColor"
            FROM order_bids ob
            JOIN users u ON ob.courier_id = u.id
            JOIN courier_profiles cp ON u.id = cp.user_id
-           WHERE ob.order_id = $1 AND ob.status = 'PENDING'`,
+           WHERE ob.order_id = $1 AND ob.status = 'PENDING'
+           ORDER BY COALESCE(ob.updated_at, ob.created_at) DESC`,
           [r.id]
         );
         bids = bidsRes.rows.map((b: any) => ({
           bidId: b.bidId,
+          orderId: b.orderId,
           courierId: b.courierId,
           bidAmount: Number(b.bidAmount),
           etaMinutes: Number(b.etaMinutes || 10),
+          lastOfferedBy: b.lastOfferedBy || 'COURIER',
+          createdAt: b.createdAt,
+          updatedAt: b.updatedAt || b.createdAt,
           courierName: b.courierName,
           courierRating: Number(b.courierRating || 5.0),
+          courierAvatarUrl: b.courierAvatarUrl || null,
           vehicleType: b.vehicleType,
           vehiclePlate: b.vehiclePlate,
+          vehicleModel: b.vehicleModel || null,
+          vehicleColor: b.vehicleColor || null,
         }));
       }
 
@@ -821,7 +866,6 @@ export const orderService = {
       `UPDATE courier_profiles
        SET current_location = ST_SetSRID(ST_MakePoint($1, $2), 4326),
            current_bearing = $3,
-           is_online = TRUE,
            last_ping_at = NOW()
        WHERE user_id = $4`,
       [coords.longitude, coords.latitude, coords.bearing || 0, courierUserId]

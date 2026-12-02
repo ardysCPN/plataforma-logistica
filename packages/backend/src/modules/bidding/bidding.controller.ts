@@ -30,6 +30,34 @@ export const biddingController = {
     }
   },
 
+  async counterOfferByClient(req: Request, res: Response): Promise<void> {
+    try {
+      if (!req.user || req.user.role !== 'CLIENT') {
+        res.status(403).json({ error: 'Solo los clientes pueden contraofertar una propuesta de conductor' });
+        return;
+      }
+      const result = await biddingService.counterOfferBidByClient(req.user.id, req.body);
+      res.json(result);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Error al enviar contraoferta';
+      res.status(400).json({ error: message });
+    }
+  },
+
+  async acceptCounterByCourier(req: Request, res: Response): Promise<void> {
+    try {
+      if (!req.user || req.user.role !== 'COURIER') {
+        res.status(403).json({ error: 'Solo los conductores pueden aceptar la contraoferta del cliente' });
+        return;
+      }
+      const result = await biddingService.acceptClientCounterByCourier(req.user.id, req.body);
+      res.json(result);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Error al aceptar contraoferta';
+      res.status(400).json({ error: message });
+    }
+  },
+
   async claimErrand(req: Request, res: Response): Promise<void> {
     try {
       if (!req.user || req.user.role !== 'COURIER') {

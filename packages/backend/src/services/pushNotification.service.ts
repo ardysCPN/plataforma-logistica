@@ -120,6 +120,7 @@ export const pushNotificationService = {
          JOIN courier_profiles cp ON u.id = cp.user_id
          WHERE u.role = 'COURIER'
            AND u.status = 'ACTIVE'
+           AND cp.is_online = TRUE
            AND u.expo_push_token IS NOT NULL
            AND (
              cp.current_location IS NULL

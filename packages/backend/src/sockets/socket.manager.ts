@@ -12,6 +12,7 @@ import {
   SocketOrderNewAvailablePayload,
   SocketCorridorAlertPayload,
   SocketBidReceivedPayload,
+  SocketBidCounterClientPayload,
   SocketOrderAssignedPayload,
   SocketOrderStatusChangePayload,
 } from '@plataforma/shared';
@@ -42,7 +43,7 @@ export const initSocketManager = (io: SocketIOServer) => {
     }
   });
 
-  io.on('connection', (socket: AuthenticatedSocket) => {
+  io.on('connection', async (socket: AuthenticatedSocket) => {
     const user = socket.user;
     if (user) {
       // Unirse a sala personal y sala de rol
@@ -50,9 +51,38 @@ export const initSocketManager = (io: SocketIOServer) => {
       socket.join(`role:${user.role}`);
 
       if (user.role === 'COURIER') {
-        db.query(`UPDATE courier_profiles SET is_online = TRUE WHERE user_id = $1`, [user.id]);
+        try {
+          const profRes = await db.query<{ isOnline: boolean }>(
+            `SELECT is_online as "isOnline" FROM courier_profiles WHERE user_id = $1`,
+            [user.id]
+          );
+          const isOnline = profRes.rows[0]?.isOnline ?? true;
+          if (isOnline) {
+            socket.join('couriers:available');
+          } else {
+            socket.leave('couriers:available');
+          }
+          socket.emit(SOCKET_EVENTS.COURIER_AVAILABILITY_UPDATED, { isOnline });
+        } catch {
+          socket.join('couriers:available');
+        }
       }
     }
+
+    // Cambio de disponibilidad del conductor en tiempo real (Disponible / No disponible)
+    socket.on(SOCKET_EVENTS.COURIER_AVAILABILITY, async (payload: { isOnline?: boolean }) => {
+      if (!user || user.role !== 'COURIER') return;
+      const isOnline = Boolean(payload?.isOnline);
+      try {
+        await db.query(
+          `UPDATE courier_profiles SET is_online = $1, last_ping_at = NOW() WHERE user_id = $2`,
+          [isOnline, user.id]
+        );
+        await socketEvents.syncCourierAvailability(user.id, isOnline);
+      } catch (err) {
+        console.error('Error actualizando disponibilidad del conductor:', err);
+      }
+    });
 
     // Unirse a sala específica de una orden activa
     socket.on('order:join', (orderId: string) => {
@@ -109,20 +139,29 @@ export const initSocketManager = (io: SocketIOServer) => {
       }
     });
 
-    // Mensajería de chat en tiempo real
-    socket.on(SOCKET_EVENTS.CHAT_SEND, async (payload: SocketChatSendPayload) => {
-      if (!user) return;
+    // Mensajería de chat en tiempo real (con confirmación ack instantánea)
+    socket.on(
+      SOCKET_EVENTS.CHAT_SEND,
+      async (payload: SocketChatSendPayload, ack?: (res: { ok: boolean; message?: any; error?: string }) => void) => {
+        if (!user) {
+          ack?.({ ok: false, error: 'Socket no autenticado' });
+          return;
+        }
 
-      try {
-        const savedMessage = await chatService.saveMessage(user.id, payload);
-        socketEvents.emitChatReceive(savedMessage);
-      } catch (err: unknown) {
-        socket.emit('error', {
-          event: SOCKET_EVENTS.CHAT_SEND,
-          message: err instanceof Error ? err.message : 'Error al enviar mensaje',
-        });
+        try {
+          const savedMessage = await chatService.saveMessage(user.id, payload);
+          socketEvents.emitChatReceive(savedMessage);
+          ack?.({ ok: true, message: savedMessage });
+        } catch (err: unknown) {
+          const errorMsg = err instanceof Error ? err.message : 'Error al enviar mensaje';
+          socket.emit('error', {
+            event: SOCKET_EVENTS.CHAT_SEND,
+            message: errorMsg,
+          });
+          ack?.({ ok: false, error: errorMsg });
+        }
       }
-    });
+    );
 
     // Indicador de escritura en tiempo real ("escribiendo...")
     socket.on(SOCKET_EVENTS.CHAT_TYPING, async (payload: { orderId: string; isTyping: boolean }) => {
@@ -152,11 +191,10 @@ export const initSocketManager = (io: SocketIOServer) => {
     });
 
     socket.on('disconnect', () => {
+      // No cambiar is_online a FALSE automáticamente en desconexiones temporales de red o pantalla bloqueada:
+      // el conductor permanece disponible hasta que cambie su estado manualmente o cierre sesión.
       if (user && user.role === 'COURIER') {
-        db.query(
-          `UPDATE courier_profiles SET is_online = FALSE, last_ping_at = NOW() WHERE user_id = $1`,
-          [user.id]
-        ).catch(() => {});
+        db.query(`UPDATE courier_profiles SET last_ping_at = NOW() WHERE user_id = $1`, [user.id]).catch(() => {});
       }
     });
   });
@@ -164,6 +202,22 @@ export const initSocketManager = (io: SocketIOServer) => {
 
 // Emisores Helper para uso desde los servicios
 export const socketEvents = {
+  async syncCourierAvailability(courierId: string, isOnline: boolean) {
+    if (!ioInstance) return;
+    try {
+      const sockets = await ioInstance.in(`user:${courierId}`).fetchSockets();
+      for (const s of sockets) {
+        if (isOnline) {
+          s.join('couriers:available');
+        } else {
+          s.leave('couriers:available');
+        }
+      }
+      ioInstance.to(`user:${courierId}`).emit(SOCKET_EVENTS.COURIER_AVAILABILITY_UPDATED, { isOnline });
+    } catch {
+      // Ignorar errores de sincronización
+    }
+  },
   emitLocationFeed(
     orderId: string,
     payload: { orderId: string; latitude: number; longitude: number; bearing?: number },
@@ -215,7 +269,8 @@ export const socketEvents = {
 
   emitNewOrderAvailable(payload: SocketOrderNewAvailablePayload) {
     if (ioInstance) {
-      ioInstance.to('role:COURIER').emit(SOCKET_EVENTS.ORDER_NEW_AVAILABLE, payload);
+      // Solo notificar en vivo a los conductores marcados como DISPONIBLES
+      ioInstance.to('couriers:available').emit(SOCKET_EVENTS.ORDER_NEW_AVAILABLE, payload);
     }
   },
 
@@ -228,6 +283,15 @@ export const socketEvents = {
   emitBidReceived(clientId: string, payload: SocketBidReceivedPayload) {
     if (ioInstance) {
       ioInstance.to(`user:${clientId}`).emit(SOCKET_EVENTS.BID_RECEIVED, payload);
+    }
+  },
+
+  emitBidCounterClient(courierId: string, orderId: string, payload: SocketBidCounterClientPayload) {
+    if (ioInstance) {
+      ioInstance
+        .to(`user:${courierId}`)
+        .to(`order:${orderId}`)
+        .emit(SOCKET_EVENTS.BID_COUNTER_CLIENT, payload);
     }
   },
 

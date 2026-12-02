@@ -1,9 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { View, Text, Platform, Animated } from 'react-native';
+import { View, Text, Platform } from 'react-native';
 import { getSocket } from '../../services/socket';
+import { useAuthStore } from '../../stores/authStore';
 
 export const NetworkStatusBanner: React.FC = () => {
   const [isOffline, setIsOffline] = useState(false);
+  const token = useAuthStore((s) => s.token);
 
   useEffect(() => {
     // 1. Detección en Web / PWA mediante navigator
@@ -24,8 +26,13 @@ export const NetworkStatusBanner: React.FC = () => {
       };
     }
 
-    // 2. Detección en Móvil mediante eventos de Socket.io con debounce antirruido
-    const socket = getSocket();
+    // 2. Detección en Móvil: esperar a que exista sesión autenticada para no abrir socket anónimo prematuro
+    if (!token) {
+      setIsOffline(false);
+      return;
+    }
+
+    const socket = getSocket(token);
     let offlineTimer: any = null;
 
     const handleConnect = () => {
@@ -64,7 +71,7 @@ export const NetworkStatusBanner: React.FC = () => {
       socket.off('disconnect', handleDisconnect);
       socket.off('connect_error', handleConnectError);
     };
-  }, []);
+  }, [token]);
 
   if (!isOffline) return null;
 

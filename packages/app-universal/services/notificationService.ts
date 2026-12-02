@@ -254,7 +254,12 @@ export const notificationService = {
     if (Platform.OS !== 'web' && Notifications) {
       try {
         await this.init();
-        if (!this.permissionGranted) return;
+        if (!this.permissionGranted) {
+          // Re-verificar permiso real en caso de que el usuario lo haya aceptado después de init()
+          const { status } = await Notifications.getPermissionsAsync();
+          this.permissionGranted = status === 'granted';
+          if (!this.permissionGranted) return;
+        }
 
         // Reemplazar notificación previa del mismo grupo (identifier estable) para no apilar decenas
         await Notifications.scheduleNotificationAsync({

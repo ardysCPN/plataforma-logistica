@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, TouchableOpacity, ScrollView, Alert, Platform, ActivityIndicator, Linking, Image } from 'react-native';
+import { View, Text, TouchableOpacity, ScrollView, Alert, Platform, ActivityIndicator, Linking, Image, AppState } from 'react-native';
 import { useRouter } from 'expo-router';
 import { UniversalMap, NearbyCourierMarker } from '../../components/map/UniversalMap';
 import { Input } from '../../components/common/Input';
@@ -20,7 +20,7 @@ import { ConfirmationDialog } from '../../components/common/ConfirmationDialog';
 import { UpdatePromptModal } from '../../components/common/UpdatePromptModal';
 import { useAuthStore } from '../../stores/authStore';
 import { api } from '../../services/api';
-import { getSocket } from '../../services/socket';
+import { getSocket, joinOrderRoom, onSocketConnect } from '../../services/socket';
 import { locationTracker } from '../../services/locationTracker';
 import { soundNotification } from '../../services/soundNotification';
 import { notificationService } from '../../services/notificationService';
@@ -49,18 +49,26 @@ export default function ClientHomeScreen() {
 
   // Ubicación del usuario (GPS)
   const [userLocation, setUserLocation] = useState<GeoPoint | null>(() => locationTracker.getCachedLocation());
+  const [userLocationAddress, setUserLocationAddress] = useState<string>('Mi ubicación actual');
   const [locatingGps, setLocatingGps] = useState(false);
 
-  // Estados de solicitud
+  // Estados de solicitud:
+  // - Domicilio / Mandado: Desde = lugar/comercio donde se recoge, Hasta = ubicación del cliente (GPS)
+  // - Transporte: Desde = ubicación del cliente (GPS), Hasta = destino al que viaja
   const [serviceType, setServiceType] = useState<ServiceType>('DELIVERY');
-  const [originAddress, setOriginAddress] = useState('Mi ubicación actual');
-  const [originPoint, setOriginPoint] = useState<GeoPoint>(() => locationTracker.getCachedLocation() || DEFAULT_CITY_CENTER);
+  const [originAddress, setOriginAddress] = useState('');
+  const [originPoint, setOriginPoint] = useState<GeoPoint | null>(null);
   const [intermediateStops, setIntermediateStops] = useState<StopItem[]>([]);
-  const [destAddress, setDestAddress] = useState('');
-  const [destPoint, setDestPoint] = useState<GeoPoint | null>(null);
+  const [destAddress, setDestAddress] = useState('Mi ubicación actual');
+  const [destPoint, setDestPoint] = useState<GeoPoint | null>(() => locationTracker.getCachedLocation() || DEFAULT_CITY_CENTER);
   const [description, setDescription] = useState('');
   const [estimatedPurchase, setEstimatedPurchase] = useState('25000');
   const [offeredPrice, setOfferedPrice] = useState('10000');
+
+  // Contraoferta bidireccional del cliente sobre una oferta de conductor
+  const [counteringBidId, setCounteringBidId] = useState<string | null>(null);
+  const [clientCounterValue, setClientCounterValue] = useState<string>('');
+  const [sendingCounterBid, setSendingCounterBid] = useState<boolean>(false);
 
   // Estado de orden activa
   const [activeOrder, setActiveOrder] = useState<ServiceOrder | null>(null);
@@ -122,8 +130,8 @@ export default function ClientHomeScreen() {
     activeRouteCoordsRef.current = activeRouteCoords;
   }, [activeRouteCoords]);
 
-  // Función explícita para capturar GPS del cliente
-  const handleCaptureGps = async () => {
+  // Función explícita para capturar GPS del cliente y asignarlo al campo indicado ('origin' | 'dest' | auto según servicio)
+  const handleCaptureGps = async (targetField?: 'origin' | 'dest') => {
     setLocatingGps(true);
     try {
       const granted = await locationTracker.requestPermissions(false);
@@ -131,12 +139,28 @@ export default function ClientHomeScreen() {
         const loc = await locationTracker.getCurrentLocation();
         if (loc) {
           setUserLocation(loc);
-          setOriginPoint(loc);
           geocodingService.detectCurrentCity(loc).catch(() => {});
+          const resolvedField = targetField || (serviceType === 'TRANSPORT' ? 'origin' : 'dest');
+          const fallbackLabel = `Mi ubicación actual (${loc.latitude.toFixed(4)}, ${loc.longitude.toFixed(4)})`;
+
+          if (resolvedField === 'origin') {
+            setOriginPoint(loc);
+            setOriginAddress(fallbackLabel);
+          } else {
+            setDestPoint(loc);
+            setDestAddress(fallbackLabel);
+          }
+
           geocodingService
             .reverseGeocode(loc)
-            .then((readable) => setOriginAddress(readable || `Mi ubicación actual`))
-            .catch(() => setOriginAddress(`Mi ubicación actual (${loc.latitude.toFixed(4)}, ${loc.longitude.toFixed(4)})`));
+            .then((readable) => {
+              const label = readable || 'Mi ubicación actual';
+              setUserLocationAddress(label);
+              if (resolvedField === 'origin') setOriginAddress(label);
+              else setDestAddress(label);
+            })
+            .catch(() => {});
+
           fetchNearbyCouriers(loc.latitude, loc.longitude);
         }
       } else {
@@ -151,32 +175,75 @@ export default function ClientHomeScreen() {
     }
   };
 
+  // Cambiar tipo de servicio adaptando Desde / Hasta automáticamente:
+  // - Domicilio / Mandado: Desde = lugar de recogida (vacío), Hasta = ubicación del cliente
+  // - Transporte: Desde = ubicación del cliente, Hasta = destino (vacío)
+  const handleSelectServiceType = (nextType: ServiceType) => {
+    if (nextType === serviceType) return;
+    const wasTransport = serviceType === 'TRANSPORT';
+    const willBeTransport = nextType === 'TRANSPORT';
+    setServiceType(nextType);
+
+    if (wasTransport !== willBeTransport) {
+      const myLoc = userLocation || DEFAULT_CITY_CENTER;
+      if (willBeTransport) {
+        // Pasando a Transporte: cliente es el origen (Desde)
+        setOriginPoint(myLoc);
+        setOriginAddress(userLocationAddress || 'Mi ubicación actual');
+        setDestPoint(null);
+        setDestAddress('');
+      } else {
+        // Pasando a Domicilio / Mandado: cliente es la entrega (Hasta)
+        setOriginPoint(null);
+        setOriginAddress('');
+        setDestPoint(myLoc);
+        setDestAddress(userLocationAddress || 'Mi ubicación actual');
+      }
+    }
+  };
+
+  // Intercambiar Desde y Hasta en 1 toque
+  const handleSwapOriginDest = () => {
+    const prevOriginAddr = originAddress;
+    const prevOriginPt = originPoint;
+    setOriginAddress(destAddress);
+    setOriginPoint(destPoint);
+    setDestAddress(prevOriginAddr);
+    setDestPoint(prevOriginPt);
+  };
+
   // 1. Inicialización de GPS
   useEffect(() => {
     let isMounted = true;
 
-    // Si ya hay ubicación en caché, iniciar allí de una vez
     const cached = locationTracker.getCachedLocation();
     if (cached) {
-      setOriginPoint(cached);
       setUserLocation(cached);
+      setDestPoint(cached);
       geocodingService.detectCurrentCity(cached).catch(() => {});
-      setOriginAddress(`Mi ubicación actual (${cached.latitude.toFixed(4)}, ${cached.longitude.toFixed(4)})`);
+      setDestAddress(`Mi ubicación actual (${cached.latitude.toFixed(4)}, ${cached.longitude.toFixed(4)})`);
       fetchNearbyCouriers(cached.latitude, cached.longitude);
     }
 
-    // Solicitar permiso de ubicación
     locationTracker.requestPermissions(false).then(async (granted) => {
       if (granted && isMounted) {
         const loc = await locationTracker.getCurrentLocation();
         if (loc && isMounted) {
           setUserLocation(loc);
-          setOriginPoint(loc);
           geocodingService.detectCurrentCity(loc).catch(() => {});
+          // En inicio (Domicilio por defecto), anclar entrega a la ubicación del cliente si aún no hay orden activa
+          if (!activeOrderRef.current) {
+            setDestPoint((prev) => prev || loc);
+          }
           geocodingService
             .reverseGeocode(loc)
             .then((readable) => {
-              if (isMounted && readable) setOriginAddress(readable);
+              if (isMounted && readable) {
+                setUserLocationAddress(readable);
+                if (!activeOrderRef.current) {
+                  setDestAddress((prev) => (!prev || prev.startsWith('Mi ubicación actual') ? readable : prev));
+                }
+              }
             })
             .catch(() => {});
           fetchNearbyCouriers(loc.latitude, loc.longitude);
@@ -203,50 +270,76 @@ export default function ClientHomeScreen() {
       .catch(() => {});
   }, []);
 
-  // Restaurar viaje activo si el cliente recarga la página o reingresa a la app
+  // Restaurar y sincronizar viaje activo (al montar, reconectar socket o regresar a primer plano)
   useEffect(() => {
     let isMounted = true;
-    api.get<any>('/api/orders/my-active')
-      .then((res) => {
-        if (!isMounted || !res.data?.order) return;
-        const o = res.data.order;
-        setActiveOrder(o);
-        if (res.data.courier) {
+
+    const syncClientActiveOrder = () => {
+      api
+        .get<any>('/api/orders/my-active')
+        .then((res) => {
+          if (!isMounted || !res.data?.order) return;
+          const o = res.data.order;
+          setActiveOrder(o);
+          if (res.data.courier) {
+            setAssignedCourier(res.data.courier);
+            if (res.data.courier.currentLocation) {
+              setCourierLocation(res.data.courier.currentLocation);
+            }
+          }
+          if (Array.isArray(res.data.bids)) setIncomingBids(res.data.bids);
+          if (o.originPoint) {
+            setOriginPoint(o.originPoint);
+            if (o.originAddress) setOriginAddress(o.originAddress);
+          }
+          if (o.destinationPoint) {
+            setDestPoint(o.destinationPoint);
+            if (o.destinationAddress) setDestAddress(o.destinationAddress);
+          }
+          joinOrderRoom(o.id);
+        })
+        .catch(() => {});
+    };
+
+    syncClientActiveOrder();
+
+    const unsubReconnect = onSocketConnect(() => {
+      syncClientActiveOrder();
+    });
+
+    const appStateSub =
+      Platform.OS !== 'web'
+        ? AppState.addEventListener('change', (state) => {
+            if (state === 'active') {
+              syncClientActiveOrder();
+            }
+          })
+        : null;
+
+    return () => {
+      isMounted = false;
+      unsubReconnect();
+      appStateSub?.remove();
+    };
+  }, []);
+
+  // Respaldo de sincronización cada 5s durante SEARCHING (ofertas) o viaje en curso (ubicación/estado)
+  useEffect(() => {
+    if (!activeOrder?.id) return;
+    const syncStatuses = ['SEARCHING', 'ACCEPTED', 'ARRIVED_AT_ORIGIN', 'PICKED_UP', 'IN_TRANSIT'];
+    if (!syncStatuses.includes(activeOrder.status)) return;
+
+    const interval = setInterval(async () => {
+      try {
+        const res = await api.get<any>('/api/orders/my-active');
+        if (res.data?.courier) {
           setAssignedCourier(res.data.courier);
           if (res.data.courier.currentLocation) {
             setCourierLocation(res.data.courier.currentLocation);
           }
         }
-        if (res.data.bids) setIncomingBids(res.data.bids);
-        if (o.originPoint) {
-          setOriginPoint(o.originPoint);
-          if (o.originAddress) setOriginAddress(o.originAddress);
-        }
-        if (o.destinationPoint) {
-          setDestPoint(o.destinationPoint);
-          if (o.destinationAddress) setDestAddress(o.destinationAddress);
-        }
-        const socket = getSocket();
-        socket.emit('order:join', o.id);
-      })
-      .catch((err) => console.warn('No hay orden activa para restaurar:', err));
-
-    return () => {
-      isMounted = false;
-    };
-  }, []);
-
-  // Respaldo de sondeo de posición del conductor cada 5s mientras el viaje esté en curso
-  useEffect(() => {
-    if (!activeOrder?.id) return;
-    const activeStatuses = ['ACCEPTED', 'ARRIVED_AT_ORIGIN', 'PICKED_UP', 'IN_TRANSIT'];
-    if (!activeStatuses.includes(activeOrder.status)) return;
-
-    const interval = setInterval(async () => {
-      try {
-        const res = await api.get<any>('/api/orders/my-active');
-        if (res.data?.courier?.currentLocation) {
-          setCourierLocation(res.data.courier.currentLocation);
+        if (Array.isArray(res.data?.bids) && res.data?.order?.status === 'SEARCHING') {
+          setIncomingBids(res.data.bids);
         }
         if (res.data?.order?.status && res.data.order.status !== activeOrderRef.current?.status) {
           setActiveOrder(res.data.order);
@@ -359,11 +452,21 @@ export default function ClientHomeScreen() {
     const handleBidReceived = (bid: SocketBidReceivedPayload) => {
       setIncomingBids((prev) => {
         const next = [bid, ...prev.filter((b) => b.courierId !== bid.courierId)];
+        // Si fue nuestra propia contraoferta reflejada desde otra sesión, solo sincronizar estado sin disparar alerta
+        if (bid.lastOfferedBy === 'CLIENT') {
+          return next;
+        }
+
         const count = next.length;
-        const title = count > 1 ? `💰 ¡Tienes ${count} ofertas de conductores!` : '💰 ¡Nueva Oferta de Conductor!';
-        const message = count > 1
-          ? `Última: ${bid.courierName} ofrece $${Number(bid.bidAmount || 0).toLocaleString()} COP`
-          : `${bid.courierName} ofrece $${Number(bid.bidAmount || 0).toLocaleString()} COP (⭐ ${(Number(bid.courierRating) || 5.0).toFixed(1)})`;
+        const title = bid.isUpdate
+          ? `🔄 ${bid.courierName} modificó su oferta`
+          : count > 1
+          ? `💰 ¡Tienes ${count} ofertas de conductores!`
+          : '💰 ¡Nueva Oferta de Conductor!';
+        const message =
+          bid.isUpdate || count === 1
+            ? `${bid.courierName} ofrece $${Number(bid.bidAmount || 0).toLocaleString('es-CO')} COP (⭐ ${(Number(bid.courierRating) || 5.0).toFixed(1)})`
+            : `Última: ${bid.courierName} ofrece $${Number(bid.bidAmount || 0).toLocaleString('es-CO')} COP`;
 
         setActiveNotification({
           id: 'bid_active',
@@ -589,10 +692,23 @@ export default function ClientHomeScreen() {
 
   // 4. Crear Orden
   const handleCreateOrder = async () => {
-    if (!destPoint || !destAddress.trim()) {
-      const msg = 'Por favor ingresa o selecciona la dirección de destino en el mapa.';
+    if (!originPoint || !originAddress.trim()) {
+      const msg =
+        serviceType === 'TRANSPORT'
+          ? 'Por favor indica desde dónde te recogemos (origen).'
+          : 'Por favor ingresa o selecciona el lugar de recogida (Desde dónde traemos tu pedido).';
       if (Platform.OS === 'web') alert(msg);
-      else Alert.alert('Destino Requerido', msg);
+      else Alert.alert('Origen / Recogida Requerido', msg);
+      return;
+    }
+
+    if (!destPoint || !destAddress.trim()) {
+      const msg =
+        serviceType === 'TRANSPORT'
+          ? 'Por favor ingresa o selecciona tu destino en el mapa.'
+          : 'Por favor indica la dirección de entrega (Hasta dónde llevamos tu pedido).';
+      if (Platform.OS === 'web') alert(msg);
+      else Alert.alert('Destino / Entrega Requerido', msg);
       return;
     }
 
@@ -618,9 +734,7 @@ export default function ClientHomeScreen() {
 
       setActiveOrder(res.data);
       setIncomingBids([]);
-
-      const socket = getSocket();
-      socket.emit('order:join', res.data.id);
+      joinOrderRoom(res.data.id);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'No se pudo crear el pedido';
       if (Platform.OS === 'web') alert(msg);
@@ -677,6 +791,47 @@ export default function ClientHomeScreen() {
       const msg = err instanceof Error ? err.message : 'No se pudo aceptar la oferta';
       if (Platform.OS === 'web') alert(msg);
       else Alert.alert('Error', msg);
+    }
+  };
+
+  // 6.1 Contraofertar la oferta de un conductor en tiempo real (Negociación Bidireccional)
+  const handleClientCounterBid = async (bidId: string, counterAmount: number) => {
+    if (!activeOrder) return;
+    if (!counterAmount || counterAmount < 1000) {
+      const msg = 'Ingresa una contraoferta válida (mínimo $1.000 COP).';
+      if (Platform.OS === 'web') alert(msg);
+      else Alert.alert('Valor inválido', msg);
+      return;
+    }
+    setSendingCounterBid(true);
+    try {
+      await api.post('/api/bids/counter', {
+        orderId: activeOrder.id,
+        bidId,
+        counterAmount,
+      });
+      setIncomingBids((prev) =>
+        prev.map((b) =>
+          b.bidId === bidId
+            ? { ...b, bidAmount: counterAmount, lastOfferedBy: 'CLIENT', updatedAt: new Date().toISOString() }
+            : b
+        )
+      );
+      setCounteringBidId(null);
+      setClientCounterValue('');
+      setActiveNotification({
+        id: `client_counter_${bidId}`,
+        updatedAt: Date.now(),
+        type: 'BID',
+        title: '💬 ¡Contraoferta Enviada!',
+        message: `Le propusiste $${counterAmount.toLocaleString('es-CO')} COP al conductor en tiempo real.`,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'No se pudo enviar la contraoferta';
+      if (Platform.OS === 'web') alert(msg);
+      else Alert.alert('Error', msg);
+    } finally {
+      setSendingCounterBid(false);
     }
   };
 
@@ -764,7 +919,7 @@ export default function ClientHomeScreen() {
 
           {/* Botón de Captura de GPS */}
           <TouchableOpacity
-            onPress={handleCaptureGps}
+            onPress={() => handleCaptureGps()}
             disabled={locatingGps}
             className="bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 px-3 py-1.5 rounded-full flex-row items-center gap-1.5 shadow-sm"
           >
@@ -780,7 +935,7 @@ export default function ClientHomeScreen() {
       {/* Mitad Superior: Mapa Universal Interactivo con Cortina Desplegable */}
       <View className={`${isCurtainCollapsed ? 'h-[75%]' : 'h-[42%]'} w-full relative transition-all duration-300`}>
         <UniversalMap
-          center={activeOrder?.originPoint || originPoint}
+          center={activeOrder?.originPoint || originPoint || destPoint || userLocation || DEFAULT_CITY_CENTER}
           origin={activeOrder?.originPoint || originPoint}
           destination={activeOrder?.destinationPoint || destPoint}
           intermediateStops={intermediateStops.map((s) => s.point)}
@@ -796,13 +951,26 @@ export default function ClientHomeScreen() {
           onRouteCalculated={(coords) => setActiveRouteCoords(coords)}
           onMapClick={async (point) => {
             if (!activeOrder) {
-              setDestPoint(point);
-              setDestAddress('Obteniendo dirección...');
-              try {
-                const readable = await geocodingService.reverseGeocode(point);
-                setDestAddress(readable || `Punto (${point.latitude.toFixed(4)}, ${point.longitude.toFixed(4)})`);
-              } catch {
-                setDestAddress(`Punto seleccionado (${point.latitude.toFixed(4)}, ${point.longitude.toFixed(4)})`);
+              // En Domicilio/Mandado si aún falta Desde (Recogida), el clic fija la recogida; de lo contrario fija el destino
+              const targetIsOrigin = serviceType !== 'TRANSPORT' && !originPoint;
+              if (targetIsOrigin) {
+                setOriginPoint(point);
+                setOriginAddress('Obteniendo dirección...');
+                try {
+                  const readable = await geocodingService.reverseGeocode(point);
+                  setOriginAddress(readable || `Punto (${point.latitude.toFixed(4)}, ${point.longitude.toFixed(4)})`);
+                } catch {
+                  setOriginAddress(`Punto seleccionado (${point.latitude.toFixed(4)}, ${point.longitude.toFixed(4)})`);
+                }
+              } else {
+                setDestPoint(point);
+                setDestAddress('Obteniendo dirección...');
+                try {
+                  const readable = await geocodingService.reverseGeocode(point);
+                  setDestAddress(readable || `Punto (${point.latitude.toFixed(4)}, ${point.longitude.toFixed(4)})`);
+                } catch {
+                  setDestAddress(`Punto seleccionado (${point.latitude.toFixed(4)}, ${point.longitude.toFixed(4)})`);
+                }
               }
             }
           }}
@@ -879,69 +1047,155 @@ export default function ClientHomeScreen() {
                     </Text>
                   </View>
                 ) : (
-                  incomingBids.map((bid) => (
-                    <TouchableOpacity
-                      key={bid.bidId}
-                      activeOpacity={0.85}
-                      onPress={() => {
-                        setSelectedCourierDetail({
-                          courierId: bid.courierId,
-                          name: bid.courierName,
-                          avatarUrl: (bid as any).courierAvatarUrl,
-                          rating: Number(bid.courierRating) || 5.0,
-                          vehicleType: bid.vehicleType,
-                          vehiclePlate: bid.vehiclePlate || undefined,
-                          vehicleModel: (bid as any).vehicleModel,
-                          vehicleColor: (bid as any).vehicleColor,
-                        });
-                        setSelectedBidPrice(Number(bid.bidAmount));
-                        setSelectedBidId(bid.bidId);
-                        setCourierDetailVisible(true);
-                      }}
-                      className="bg-slate-50 border border-slate-200 rounded-2xl p-3 mb-2 flex-row items-center justify-between"
-                    >
-                      <View className="flex-row items-center gap-2.5 flex-1 mr-2">
-                        {(bid as any).courierAvatarUrl ? (
-                          <Image
-                            source={{ uri: (bid as any).courierAvatarUrl }}
-                            className="w-12 h-12 rounded-full border-2 border-primary"
-                            resizeMode="cover"
-                          />
-                        ) : (
-                          <View className="w-12 h-12 rounded-full bg-slate-800 items-center justify-center">
-                            <Text className="text-white font-black text-base">
-                              {(bid.courierName || 'C').charAt(0).toUpperCase()}
+                  incomingBids.map((bid) => {
+                    const isCountering = counteringBidId === bid.bidId;
+                    const isWaitingCourier = bid.lastOfferedBy === 'CLIENT';
+                    return (
+                      <View
+                        key={bid.bidId}
+                        className={`rounded-2xl p-3 mb-2.5 border ${
+                          isWaitingCourier
+                            ? 'bg-amber-50/70 border-amber-300'
+                            : 'bg-slate-50 border-slate-200'
+                        }`}
+                      >
+                        <View className="flex-row items-center justify-between">
+                          <TouchableOpacity
+                            activeOpacity={0.85}
+                            onPress={() => {
+                              setSelectedCourierDetail({
+                                courierId: bid.courierId,
+                                name: bid.courierName,
+                                avatarUrl: (bid as any).courierAvatarUrl,
+                                rating: Number(bid.courierRating) || 5.0,
+                                vehicleType: bid.vehicleType,
+                                vehiclePlate: bid.vehiclePlate || undefined,
+                                vehicleModel: (bid as any).vehicleModel,
+                                vehicleColor: (bid as any).vehicleColor,
+                              });
+                              setSelectedBidPrice(Number(bid.bidAmount));
+                              setSelectedBidId(bid.bidId);
+                              setCourierDetailVisible(true);
+                            }}
+                            className="flex-row items-center gap-2.5 flex-1 mr-2"
+                          >
+                            {(bid as any).courierAvatarUrl ? (
+                              <Image
+                                source={{ uri: (bid as any).courierAvatarUrl }}
+                                className="w-12 h-12 rounded-full border-2 border-primary"
+                                resizeMode="cover"
+                              />
+                            ) : (
+                              <View className="w-12 h-12 rounded-full bg-slate-800 items-center justify-center">
+                                <Text className="text-white font-black text-base">
+                                  {(bid.courierName || 'C').charAt(0).toUpperCase()}
+                                </Text>
+                              </View>
+                            )}
+                            <View className="flex-1">
+                              <Text className="text-sm font-black text-slate-900">{bid.courierName}</Text>
+                              <Text className="text-xs text-slate-500">
+                                ⭐ {(Number(bid.courierRating) || 5.0).toFixed(1)} • {bid.vehicleType} {bid.vehiclePlate || ''}
+                              </Text>
+                              {(bid as any).vehicleModel ? (
+                                <Text className="text-[11px] text-slate-600 font-medium">
+                                  {(bid as any).vehicleModel} • {(bid as any).vehicleColor || 'Estándar'}
+                                </Text>
+                              ) : null}
+                              <Text className="text-[10px] text-primary font-bold mt-0.5">
+                                {isWaitingCourier
+                                  ? '⏳ Tu contraoferta enviada • Esperando respuesta'
+                                  : '🔍 Toca para ver perfil completo'}
+                              </Text>
+                            </View>
+                          </TouchableOpacity>
+
+                          <View className="items-end gap-1.5">
+                            <Text className="text-base font-black text-slate-900">
+                              ${Number(bid.bidAmount || 0).toLocaleString('es-CO')}
                             </Text>
+                            <View className="flex-row gap-1.5">
+                              <TouchableOpacity
+                                onPress={() => {
+                                  if (isCountering) {
+                                    setCounteringBidId(null);
+                                  } else {
+                                    setCounteringBidId(bid.bidId);
+                                    const suggested = Math.max(1000, Number(bid.bidAmount || 0) - 500);
+                                    setClientCounterValue(String(suggested));
+                                  }
+                                }}
+                                className="bg-white border border-slate-300 px-2.5 py-1.5 rounded-xl active:bg-slate-100"
+                              >
+                                <Text className="text-[11px] font-extrabold text-slate-700">
+                                  {isCountering ? '✕' : '💬 Negociar'}
+                                </Text>
+                              </TouchableOpacity>
+                              <Button
+                                title="Aceptar"
+                                variant="primary"
+                                onPress={() => handleAcceptBid(bid.bidId)}
+                                className="py-1 px-3"
+                              />
+                            </View>
+                          </View>
+                        </View>
+
+                        {/* Panel inline para que el cliente contraoferte la propuesta del conductor */}
+                        {isCountering && (
+                          <View className="mt-3 pt-3 border-t border-slate-200">
+                            <Text className="text-xs font-extrabold text-slate-800 mb-2">
+                              Tu Contraoferta para {bid.courierName}:
+                            </Text>
+                            <View className="flex-row flex-wrap gap-1.5 mb-2.5">
+                              {[-2000, -1000, -500, 500].map((delta) => {
+                                const proposed = Math.max(1000, Number(bid.bidAmount || 0) + delta);
+                                const isSel = clientCounterValue === String(proposed);
+                                return (
+                                  <TouchableOpacity
+                                    key={delta}
+                                    onPress={() => setClientCounterValue(String(proposed))}
+                                    className={`px-2.5 py-1 rounded-xl border ${
+                                      isSel
+                                        ? 'bg-primary border-primary'
+                                        : 'bg-white border-slate-300 active:bg-slate-100'
+                                    }`}
+                                  >
+                                    <Text className={`text-[11px] font-black ${isSel ? 'text-white' : 'text-slate-700'}`}>
+                                      {delta > 0 ? `+$${delta.toLocaleString('es-CO')}` : `-$${Math.abs(delta).toLocaleString('es-CO')}`}
+                                    </Text>
+                                  </TouchableOpacity>
+                                );
+                              })}
+                            </View>
+                            <View className="mb-2">
+                              <Input
+                                label="Monto que propones ($ COP)"
+                                keyboardType="numeric"
+                                value={
+                                  clientCounterValue
+                                    ? parseInt(clientCounterValue.replace(/\D/g, '') || '0', 10).toLocaleString('es-CO')
+                                    : ''
+                                }
+                                onChangeText={(val: string) => setClientCounterValue(val.replace(/\D/g, ''))}
+                                placeholder="Ej: 8.000"
+                              />
+                            </View>
+                            <Button
+                              title={`Enviar Contraoferta: $${parseInt(clientCounterValue.replace(/\D/g, '') || '0', 10).toLocaleString('es-CO')} COP 🚀`}
+                              variant="primary"
+                              loading={sendingCounterBid}
+                              onPress={() => {
+                                const amt = parseInt(clientCounterValue.replace(/\D/g, ''), 10);
+                                handleClientCounterBid(bid.bidId, amt);
+                              }}
+                              className="py-2"
+                            />
                           </View>
                         )}
-                        <View className="flex-1">
-                          <Text className="text-sm font-black text-slate-900">{bid.courierName}</Text>
-                          <Text className="text-xs text-slate-500">
-                            ⭐ {(Number(bid.courierRating) || 5.0).toFixed(1)} • {bid.vehicleType} {bid.vehiclePlate || ''}
-                          </Text>
-                          {(bid as any).vehicleModel ? (
-                            <Text className="text-[11px] text-slate-600 font-medium">
-                              {(bid as any).vehicleModel} • {(bid as any).vehicleColor || 'Estándar'}
-                            </Text>
-                          ) : null}
-                          <Text className="text-[10px] text-primary font-bold mt-0.5">
-                            🔍 Toca para ver perfil completo
-                          </Text>
-                        </View>
                       </View>
-                      <View className="items-end gap-1.5">
-                        <Text className="text-base font-black text-slate-900">
-                          ${Number(bid.bidAmount || 0).toLocaleString('es-CO')}
-                        </Text>
-                        <Button
-                          title="Aceptar"
-                          variant="primary"
-                          onPress={() => handleAcceptBid(bid.bidId)}
-                          className="py-1 px-3.5"
-                        />
-                      </View>
-                    </TouchableOpacity>
-                  ))
+                    );
+                  })
                 )}
 
                 {/* BOTÓN CANCELAR ORDEN */}
@@ -1094,7 +1348,7 @@ export default function ClientHomeScreen() {
             </View>
 
             {/* Selector de Servicio */}
-            <View className="flex-row gap-2 mb-5">
+            <View className="flex-row gap-2 mb-3">
               {(
                 [
                   { type: 'DELIVERY', label: 'Domicilio', icon: '📦' },
@@ -1104,7 +1358,7 @@ export default function ClientHomeScreen() {
               ).map((s) => (
                 <TouchableOpacity
                   key={s.type}
-                  onPress={() => setServiceType(s.type)}
+                  onPress={() => handleSelectServiceType(s.type)}
                   className={`flex-1 p-3 rounded-2xl border items-center ${
                     serviceType === s.type
                       ? 'border-primary bg-primary/10'
@@ -1123,26 +1377,50 @@ export default function ClientHomeScreen() {
               ))}
             </View>
 
-            {/* Punto de Recogida con Autocompletado Nominatim y botón GPS */}
+            {/* Indicador claro del flujo Desde -> Hasta según tipo de servicio */}
+            <View className="bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 mb-3 flex-row items-center justify-between">
+              <Text className="text-[11px] text-slate-600 font-semibold flex-1 mr-2">
+                {serviceType === 'TRANSPORT'
+                  ? '🛵 Transporte: te recogemos en tu ubicación (Desde) y te llevamos a tu destino (Hasta).'
+                  : '📦 Domicilio / Mandado: recogemos tu producto en el lugar (Desde) y lo llevamos a tu ubicación (Hasta).'}
+              </Text>
+              <TouchableOpacity
+                onPress={handleSwapOriginDest}
+                className="bg-white border border-slate-300 px-2.5 py-1 rounded-lg active:bg-slate-100"
+              >
+                <Text className="text-[11px] font-extrabold text-primary">⇅ Invertir</Text>
+              </TouchableOpacity>
+            </View>
+
+            {/* Campo 1: DESDE (Recogida / Origen) */}
             <AddressAutocomplete
-              label="Punto de Recogida / Salida"
+              label={
+                serviceType === 'TRANSPORT'
+                  ? '📍 Desde (¿Dónde te recogemos?)'
+                  : '📍 Desde (¿Dónde recogemos el producto o pedido?)'
+              }
               value={originAddress}
               onChangeText={setOriginAddress}
               onSelectLocation={(point, text) => {
                 setOriginPoint(point);
                 setOriginAddress(text);
               }}
-              nearLocation={originPoint}
+              placeholder={
+                serviceType === 'TRANSPORT'
+                  ? 'Tu dirección de salida...'
+                  : 'Ej: Restaurante, farmacia, Iglesia, Cristo Rey...'
+              }
+              nearLocation={userLocation || destPoint || DEFAULT_CITY_CENTER}
               rightAction={
                 <TouchableOpacity
-                  onPress={handleCaptureGps}
+                  onPress={() => handleCaptureGps('origin')}
                   disabled={locatingGps}
                   className="bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full flex-row items-center gap-1 active:bg-emerald-100"
                 >
                   {locatingGps ? (
                     <ActivityIndicator size="small" color="#059669" />
                   ) : (
-                    <Text className="text-[10px] font-bold text-emerald-700">🎯 Mi Ubicación (GPS)</Text>
+                    <Text className="text-[10px] font-bold text-emerald-700">🎯 Mi Ubicación</Text>
                   )}
                 </TouchableOpacity>
               }
@@ -1152,7 +1430,7 @@ export default function ClientHomeScreen() {
             {intermediateStops.map((stop, idx) => (
               <View key={stop.id} className="relative">
                 <AddressAutocomplete
-                  label={`Parada Intermedia ${idx + 1}`}
+                  label={`🟡 Parada Intermedia ${idx + 1}`}
                   value={stop.address}
                   onChangeText={(t) => {
                     setIntermediateStops((prev) =>
@@ -1165,7 +1443,7 @@ export default function ClientHomeScreen() {
                     );
                   }}
                   placeholder="Dirección de la parada intermedia..."
-                  nearLocation={originPoint}
+                  nearLocation={originPoint || userLocation || DEFAULT_CITY_CENTER}
                   rightAction={
                     <TouchableOpacity
                       onPress={() => setIntermediateStops((prev) => prev.filter((_, i) => i !== idx))}
@@ -1182,12 +1460,13 @@ export default function ClientHomeScreen() {
             {intermediateStops.length < 2 && (
               <TouchableOpacity
                 onPress={() => {
+                  const anchor = originPoint || destPoint || userLocation || DEFAULT_CITY_CENTER;
                   setIntermediateStops((prev) => [
                     ...prev,
                     {
                       id: String(Date.now()),
                       address: '',
-                      point: { latitude: originPoint.latitude + 0.004, longitude: originPoint.longitude + 0.004 },
+                      point: { latitude: anchor.latitude + 0.004, longitude: anchor.longitude + 0.004 },
                     },
                   ]);
                 }}
@@ -1197,17 +1476,38 @@ export default function ClientHomeScreen() {
               </TouchableOpacity>
             )}
 
-            {/* Punto de Destino Final con Autocompletado */}
+            {/* Campo 2: HASTA (Entrega / Destino Final) */}
             <AddressAutocomplete
-              label="Punto de Entrega / Destino Final"
+              label={
+                serviceType === 'TRANSPORT'
+                  ? '🏁 Hasta (¿A dónde vas?)'
+                  : '🏁 Hasta (¿Dónde te lo entregamos?)'
+              }
               value={destAddress}
               onChangeText={setDestAddress}
               onSelectLocation={(point, text) => {
                 setDestPoint(point);
                 setDestAddress(text);
               }}
-              placeholder="¿A dónde vas? Escribe dirección, lugar o toca en el mapa..."
-              nearLocation={originPoint}
+              placeholder={
+                serviceType === 'TRANSPORT'
+                  ? '¿A dónde vas? Escribe dirección, barrio o toca el mapa...'
+                  : 'Tu ubicación actual o dirección de entrega...'
+              }
+              nearLocation={userLocation || originPoint || DEFAULT_CITY_CENTER}
+              rightAction={
+                <TouchableOpacity
+                  onPress={() => handleCaptureGps('dest')}
+                  disabled={locatingGps}
+                  className="bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full flex-row items-center gap-1 active:bg-emerald-100"
+                >
+                  {locatingGps ? (
+                    <ActivityIndicator size="small" color="#059669" />
+                  ) : (
+                    <Text className="text-[10px] font-bold text-emerald-700">🎯 Mi Ubicación</Text>
+                  )}
+                </TouchableOpacity>
+              }
             />
 
             {serviceType === 'ERRAND' ? (

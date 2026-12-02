@@ -2,6 +2,7 @@ import { Platform } from 'react-native';
 import { getSocket } from './socket';
 import { appStorage } from './storage';
 import { api } from './api';
+import { notificationService } from './notificationService';
 import { SOCKET_EVENTS } from '@plataforma/shared';
 
 let Location: any = null;
@@ -30,6 +31,79 @@ type LocationListener = (loc: LiveLocationPoint) => void;
 let activeOrdersList: string[] = [];
 const locationListeners = new Set<LocationListener>();
 let lastHttpHeartbeatAt = 0;
+let lastBackgroundOrderPollAt = 0;
+
+export const markOrderIdsAsSeen = (orderIds: string[]) => {
+  const existing = appStorage.getJSON<string[]>('seen_order_ids') || [];
+  const merged = Array.from(new Set([...orderIds, ...existing])).slice(0, 60);
+  appStorage.setJSON('seen_order_ids', merged);
+};
+
+/**
+ * En segundo plano (cuando Android suspende WebSockets), aprovecha el Foreground Service de GPS
+ * para consultar órdenes nuevas cada ~12s SOLO si el conductor está marcado como DISPONIBLE
+ * y disparar notificaciones nativas agrupadas de inmediato.
+ */
+const checkBackgroundOrdersAndNotify = async (token: string) => {
+  if (Platform.OS === 'web' || notificationService.isAppInForeground()) return;
+
+  const now = Date.now();
+  if (now - lastBackgroundOrderPollAt < 12000) return;
+  lastBackgroundOrderPollAt = now;
+
+  const isOnlineFlag = await appStorage.getItemAsync('courier_is_online');
+  if (isOnlineFlag === 'false') return;
+
+  try {
+    const res = await api.get<any[]>('/api/orders/available', {
+      headers: { Authorization: `Bearer ${token}` },
+      timeout: 6000,
+    });
+    if (!Array.isArray(res.data) || res.data.length === 0) return;
+
+    const seenIds = (await appStorage.getJSONAsync<string[]>('seen_order_ids')) || [];
+    const seenSet = new Set(seenIds);
+
+    const newOrders = res.data.filter((o) => o?.orderId && !seenSet.has(o.orderId));
+    const clientCounters = res.data.filter(
+      (o) => o?.myBid?.lastOfferedBy === 'CLIENT' && !seenSet.has(`counter_${o.orderId}_${o.myBid.bidAmount}`)
+    );
+
+    if (newOrders.length > 0) {
+      const latest = newOrders[0];
+      const formattedPrice = Number(latest.offeredPrice || 0).toLocaleString('es-CO');
+      await notificationService.showSystemNotification({
+        title:
+          newOrders.length > 1
+            ? `🔔 ${newOrders.length} nuevos servicios disponibles`
+            : '🔔 ¡Nuevo Servicio Disponible!',
+        groupedTitle: (c) => `🔔 ${c} nuevos servicios disponibles`,
+        body: `Desde ${latest.originAddress || 'tu zona'} hasta ${latest.destinationAddress || 'destino'} • $${formattedPrice} COP`,
+        sound: true,
+        groupKey: 'domy_new_orders',
+        data: { orderId: latest.orderId, type: 'NEW_ORDER' },
+      });
+      markOrderIdsAsSeen(newOrders.map((o) => o.orderId));
+    }
+
+    if (clientCounters.length > 0) {
+      const latestCounter = clientCounters[0];
+      const amount = Number(latestCounter.myBid.bidAmount || 0).toLocaleString('es-CO');
+      await notificationService.showSystemNotification({
+        title: '💬 ¡Contraoferta del Cliente!',
+        body: `El cliente propone $${amount} COP. Abre DOMY para aceptar o negociar.`,
+        sound: true,
+        groupKey: `counter_${latestCounter.orderId}`,
+        data: { orderId: latestCounter.orderId, type: 'BID_COUNTER_CLIENT' },
+      });
+      markOrderIdsAsSeen(
+        clientCounters.map((o) => `counter_${o.orderId}_${o.myBid.bidAmount}`)
+      );
+    }
+  } catch {
+    // Reintentar en el próximo tick del Foreground Service
+  }
+};
 
 const notifyLocationListeners = (point: LiveLocationPoint) => {
   locationListeners.forEach((cb) => {
@@ -74,9 +148,9 @@ const sendCourierLocationUpdate = async (coords: LiveLocationPoint) => {
   //    o cada 10s como latido de persistencia en BD cuando está conectado por socket.
   const now = Date.now();
   const shouldPostHttp = !sentViaSocket || now - lastHttpHeartbeatAt >= 10000;
-  if (shouldPostHttp) {
-    const token = await appStorage.getItemAsync('auth_token');
-    if (token) {
+  const token = await appStorage.getItemAsync('auth_token');
+  if (token) {
+    if (shouldPostHttp) {
       lastHttpHeartbeatAt = now;
       api
         .post('/api/orders/courier/location', payload, {
@@ -84,6 +158,8 @@ const sendCourierLocationUpdate = async (coords: LiveLocationPoint) => {
         })
         .catch(() => {});
     }
+    // 3. Verificación silenciosa de pedidos y contraofertas nuevas en segundo plano
+    await checkBackgroundOrdersAndNotify(token);
   }
 };
 

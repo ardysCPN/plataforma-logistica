@@ -101,8 +101,11 @@ export const RatingsModal: React.FC<RatingsModalProps> = ({ visible, onClose }) 
           showsVerticalScrollIndicator={false}
           contentContainerStyle={{ paddingBottom: 40 }}
         >
-          {/* Tarjeta Principal de Puntuación Promedio */}
-          <View className="bg-gradient-to-br from-amber-500 to-orange-600 rounded-3xl p-5 mb-5 shadow-lg border border-amber-400/40">
+          {/* Tarjeta Principal de Puntuación Promedio (fondo sólido de alto contraste compatible con Android APK y Web) */}
+          <View
+            className="bg-orange-600 rounded-3xl p-5 mb-5 shadow-lg border border-amber-400/40"
+            style={{ backgroundColor: '#EA580C' }}
+          >
             <View className="flex-row items-center justify-between">
               <View>
                 <Text className="text-xs font-bold text-amber-100 uppercase tracking-wider mb-1">

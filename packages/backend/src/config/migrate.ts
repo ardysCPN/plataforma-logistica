@@ -179,6 +179,10 @@ ALTER TABLE courier_profiles ADD COLUMN IF NOT EXISTS vehicle_color VARCHAR(40);
 
 -- 12. Columnas de Versión 1.0.10: Notificaciones Push Nativas en Segundo Plano (Expo Push / FCM)
 ALTER TABLE users ADD COLUMN IF NOT EXISTS expo_push_token TEXT;
+
+-- 13. Columnas de Versión 1.0.11: Negociación Bidireccional de Ofertas y Contraofertas en Vivo
+ALTER TABLE order_bids ADD COLUMN IF NOT EXISTS last_offered_by VARCHAR(20) DEFAULT 'COURIER';
+ALTER TABLE order_bids ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
 `;
 
 /**

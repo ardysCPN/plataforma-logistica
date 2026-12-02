@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, ScrollView, TextInput, TouchableOpacity, KeyboardAvoidingView, Platform, StatusBar, BackHandler, StyleSheet } from 'react-native';
+import { View, Text, ScrollView, TextInput, TouchableOpacity, KeyboardAvoidingView, Platform, StatusBar, BackHandler, StyleSheet, AppState } from 'react-native';
 import { Button } from '../common/Button';
 import { api } from '../../services/api';
-import { getSocket } from '../../services/socket';
+import { getSocket, joinOrderRoom, onSocketConnect } from '../../services/socket';
 import { soundNotification } from '../../services/soundNotification';
 import { ChatMessage, SOCKET_EVENTS } from '@plataforma/shared';
 
@@ -50,16 +50,52 @@ export const ChatModal: React.FC<ChatModalProps> = ({
   useEffect(() => {
     if (!visible || !orderId) return;
 
-    // Cargar historial previo
-    api.get<ChatMessage[]>(`/api/chat/history/${orderId}`)
-      .then((res) => {
-        setMessages(res.data);
-        setTimeout(() => scrollViewRef.current?.scrollToEnd({ animated: false }), 200);
-      })
-      .catch((err) => console.warn('Error cargando historial de chat:', err));
+    let isMounted = true;
+
+    const loadHistory = () => {
+      api
+        .get<ChatMessage[]>(`/api/chat/history/${orderId}`)
+        .then((res) => {
+          if (!isMounted || !Array.isArray(res.data)) return;
+          setMessages((prev) => {
+            // Preservar mensajes optimistas aún en vuelo mientras se sincroniza historial real
+            const pendingOptimistic = prev.filter(
+              (m) => m.id.startsWith('temp_') && !res.data.some((srv) => srv.content === m.content && srv.senderId === m.senderId)
+            );
+            return [...res.data, ...pendingOptimistic];
+          });
+          setTimeout(() => scrollViewRef.current?.scrollToEnd({ animated: false }), 150);
+        })
+        .catch((err) => console.warn('Error cargando historial de chat:', err));
+    };
+
+    loadHistory();
 
     const socket = getSocket();
-    socket.emit('order:join', orderId);
+    joinOrderRoom(orderId);
+
+    const unsubReconnect = onSocketConnect(() => {
+      joinOrderRoom(orderId);
+      loadHistory();
+    });
+
+    const appStateSub =
+      Platform.OS !== 'web'
+        ? AppState.addEventListener('change', (state) => {
+            if (state === 'active') {
+              joinOrderRoom(orderId);
+              loadHistory();
+            }
+          })
+        : null;
+
+    // Respaldo de sincronización silenciosa cada 6s solo si el socket estuviera desconectado
+    const fallbackSync = setInterval(() => {
+      const s = getSocket();
+      if (!s.connected) {
+        loadHistory();
+      }
+    }, 6000);
 
     const handleMessage = (msg: ChatMessage) => {
       if (msg.orderId === orderId) {
@@ -68,10 +104,8 @@ export const ChatModal: React.FC<ChatModalProps> = ({
           setCounterpartTyping(false);
         }
         setMessages((prev) => {
-          // Si ya existe exactamente con el mismo ID de base de datos
           if (prev.some((m) => m.id === msg.id)) return prev;
 
-          // Si es un mensaje propio confirmado por el servidor, reemplazar el mensaje temporal
           if (msg.senderId === currentUserId) {
             const tempIdx = prev.findIndex((m) => m.id.startsWith('temp_') && m.content === msg.content);
             if (tempIdx !== -1) {
@@ -82,7 +116,7 @@ export const ChatModal: React.FC<ChatModalProps> = ({
           }
           return [...prev, msg];
         });
-        setTimeout(() => scrollViewRef.current?.scrollToEnd({ animated: true }), 100);
+        setTimeout(() => scrollViewRef.current?.scrollToEnd({ animated: true }), 80);
       }
     };
 
@@ -97,9 +131,12 @@ export const ChatModal: React.FC<ChatModalProps> = ({
     socket.on(SOCKET_EVENTS.CHAT_TYPING, handleTyping);
 
     return () => {
+      isMounted = false;
+      unsubReconnect();
+      appStateSub?.remove();
+      clearInterval(fallbackSync);
       socket.off(SOCKET_EVENTS.CHAT_RECEIVE, handleMessage);
       socket.off(SOCKET_EVENTS.CHAT_TYPING, handleTyping);
-      // No salimos de la sala ('order:leave') para continuar recibiendo notificaciones mientras la orden esté activa
     };
   }, [visible, orderId, currentUserId]);
 
@@ -147,15 +184,7 @@ export const ChatModal: React.FC<ChatModalProps> = ({
     setLoading(true);
     try {
       const socket = getSocket();
-      // Enviar por socket
-      if (socket && socket.connected) {
-        socket.emit(SOCKET_EVENTS.CHAT_SEND, {
-          orderId,
-          messageType: 'TEXT',
-          content,
-        });
-      } else {
-        // Fallback HTTP directo cuando el socket no esté conectado
+      const sendViaHttp = async () => {
         const res = await api.post<ChatMessage>('/api/chat', {
           orderId,
           messageType: 'TEXT',
@@ -163,6 +192,9 @@ export const ChatModal: React.FC<ChatModalProps> = ({
         });
         if (res.data) {
           setMessages((prev) => {
+            if (prev.some((m) => m.id === res.data.id)) {
+              return prev.filter((m) => m.id !== tempId);
+            }
             const idx = prev.findIndex((m) => m.id === tempId);
             if (idx !== -1) {
               const updated = [...prev];
@@ -172,6 +204,49 @@ export const ChatModal: React.FC<ChatModalProps> = ({
             return [...prev, res.data];
           });
         }
+      };
+
+      // Enviar por socket con confirmación ack; si no responde en 2.5s, respaldo HTTP automático
+      if (socket && socket.connected) {
+        let settled = false;
+        const fallbackTimer = setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            sendViaHttp().catch(() => {});
+          }
+        }, 2500);
+
+        socket.emit(
+          SOCKET_EVENTS.CHAT_SEND,
+          {
+            orderId,
+            messageType: 'TEXT',
+            content,
+          },
+          (ack?: { ok?: boolean; message?: ChatMessage }) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(fallbackTimer);
+            if (ack?.ok && ack.message) {
+              setMessages((prev) => {
+                if (prev.some((m) => m.id === ack.message!.id)) {
+                  return prev.filter((m) => m.id !== tempId);
+                }
+                const idx = prev.findIndex((m) => m.id === tempId);
+                if (idx !== -1) {
+                  const updated = [...prev];
+                  updated[idx] = ack.message!;
+                  return updated;
+                }
+                return [...prev, ack.message!];
+              });
+            } else {
+              sendViaHttp().catch(() => {});
+            }
+          }
+        );
+      } else {
+        await sendViaHttp();
       }
     } catch (err) {
       console.warn('Error enviando mensaje por chat:', err);

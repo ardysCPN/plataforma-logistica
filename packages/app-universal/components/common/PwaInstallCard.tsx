@@ -114,7 +114,10 @@ export const PwaInstallCard: React.FC<PwaInstallCardProps> = ({ variant = 'card'
 
   return (
     <>
-      <View className="bg-gradient-to-r from-slate-900 to-slate-800 border-2 border-primary/30 rounded-3xl p-5 my-4 shadow-lg overflow-hidden relative">
+      <View
+        className="bg-slate-900 border-2 border-primary/30 rounded-3xl p-5 my-4 shadow-lg overflow-hidden relative"
+        style={{ backgroundColor: '#0F172A' }}
+      >
         <View className="flex-row items-start justify-between">
           <View className="flex-1 mr-3">
             <View className="flex-row items-center gap-1.5 mb-1.5">

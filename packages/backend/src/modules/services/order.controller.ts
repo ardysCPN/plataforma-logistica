@@ -92,7 +92,8 @@ export const orderController = {
 
   async getAvailable(req: Request, res: Response): Promise<void> {
     try {
-      const orders = await orderService.getAvailableOrders();
+      const courierId = req.user?.role === 'COURIER' ? req.user.id : undefined;
+      const orders = await orderService.getAvailableOrders(courierId);
       res.json(orders);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Error obteniendo órdenes disponibles';
@@ -192,6 +193,35 @@ export const orderController = {
       res.json(result);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Error al actualizar ubicación';
+      res.status(500).json({ error: message });
+    }
+  },
+
+  async getCourierAvailability(req: Request, res: Response): Promise<void> {
+    try {
+      if (!req.user || req.user.role !== 'COURIER') {
+        res.status(403).json({ error: 'Solo conductores pueden consultar disponibilidad' });
+        return;
+      }
+      const data = await orderService.getCourierAvailability(req.user.id);
+      res.json(data);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Error consultando disponibilidad';
+      res.status(500).json({ error: message });
+    }
+  },
+
+  async setCourierAvailability(req: Request, res: Response): Promise<void> {
+    try {
+      if (!req.user || req.user.role !== 'COURIER') {
+        res.status(403).json({ error: 'Solo conductores pueden cambiar su disponibilidad' });
+        return;
+      }
+      const { isOnline } = req.body as { isOnline: boolean };
+      const data = await orderService.setCourierAvailability(req.user.id, Boolean(isOnline));
+      res.json(data);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Error actualizando disponibilidad';
       res.status(500).json({ error: message });
     }
   },

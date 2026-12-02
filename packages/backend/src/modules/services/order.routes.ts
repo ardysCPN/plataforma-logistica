@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { orderController } from './order.controller';
 import { authenticateJWT, requireRole } from '../../middlewares/auth';
 import { validate } from '../../middlewares/validate';
-import { createOrderSchema, verifyOtpSchema } from '@plataforma/shared';
+import { createOrderSchema, verifyOtpSchema, courierAvailabilitySchema } from '@plataforma/shared';
 
 export const orderRouter = Router();
 
@@ -19,6 +19,14 @@ orderRouter.get('/available', authenticateJWT, orderController.getAvailable);
 orderRouter.get('/history', authenticateJWT, orderController.getHistory);
 orderRouter.get('/my-active', authenticateJWT, orderController.getMyActive);
 orderRouter.post('/courier/location', authenticateJWT, requireRole(['COURIER']), orderController.updateCourierLocation);
+orderRouter.get('/courier/availability', authenticateJWT, requireRole(['COURIER']), orderController.getCourierAvailability);
+orderRouter.patch(
+  '/courier/availability',
+  authenticateJWT,
+  requireRole(['COURIER']),
+  validate(courierAvailabilitySchema),
+  orderController.setCourierAvailability
+);
 orderRouter.get('/courier/ratings', authenticateJWT, requireRole(['COURIER']), orderController.getCourierRatings);
 orderRouter.get('/public-track/:id', orderController.getPublicTrack);
 

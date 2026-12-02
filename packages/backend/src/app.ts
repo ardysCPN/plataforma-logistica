@@ -48,18 +48,18 @@ app.get('/health', async (_req: Request, res: Response) => {
 app.get('/', (_req: Request, res: Response) => {
   res.json({
     name: 'Plataforma Logística API',
-    version: '1.0.10',
+    version: '1.0.11',
     documentation: 'Especificación SDD en /agent.md',
   });
 });
 
 app.get('/api/version', (_req: Request, res: Response) => {
   res.json({
-    latestVersion: '1.0.10',
-    latestVersionCode: 12,
+    latestVersion: '1.0.11',
+    latestVersionCode: 13,
     minRequiredVersion: '1.0.0',
     apkDownloadUrl: 'https://domiapp.adhsolutions.tech/downloads/domy.apk',
-    releaseNotes: 'Eliminación total de parpadeo en notificaciones del conductor, agrupación inteligente en segundo plano, persistencia real de sesión y GPS continuo con pantalla bloqueada, búsqueda de direcciones optimizada para Quibdó y Colombia, y vista de navegación 3D estilo Waze/Uber.',
+    releaseNotes: 'Sincronización real instantánea APK/PWA/Web (corrección de reconexión JWT en sockets), toggle Disponible/No Disponible para conductores con notificaciones focalizadas y en segundo plano, negociación bidireccional de ofertas y contraofertas en tiempo real, flujo inteligente Desde/Hasta para Domicilio vs Transporte, chat instantáneo garantizado y contraste corregido en Mis Calificaciones.',
     releaseDate: '2026-12-01',
   });
 });

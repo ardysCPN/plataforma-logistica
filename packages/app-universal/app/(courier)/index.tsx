@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { View, Text, TouchableOpacity, ScrollView, Alert, Platform, Linking, ActivityIndicator, TextInput } from 'react-native';
+import { View, Text, TouchableOpacity, ScrollView, Alert, Platform, Linking, ActivityIndicator, TextInput, AppState } from 'react-native';
 import { useRouter } from 'expo-router';
 import { UniversalMap } from '../../components/map/UniversalMap';
 import { Button } from '../../components/common/Button';
@@ -18,9 +18,10 @@ import { DailyEarningsModal } from '../../components/courier/DailyEarningsModal'
 import { RatingsModal } from '../../components/courier/RatingsModal';
 import { useAuthStore } from '../../stores/authStore';
 import { api } from '../../services/api';
-import { getSocket } from '../../services/socket';
-import { locationTracker, setActiveOrdersForTracker } from '../../services/locationTracker';
+import { getSocket, joinOrderRoom, onSocketConnect } from '../../services/socket';
+import { locationTracker, setActiveOrdersForTracker, markOrderIdsAsSeen } from '../../services/locationTracker';
 import { notificationService } from '../../services/notificationService';
+import { appStorage } from '../../services/storage';
 import { DEFAULT_CITY_CENTER } from '../../services/geocodingService';
 import { versionService, VersionCheckResult } from '../../services/versionService';
 import { formatServiceType, formatOrderStatus, getServiceIcon } from '../../utils/formatters';
@@ -30,8 +31,15 @@ import {
   SocketOrderNewAvailablePayload,
   SocketCorridorAlertPayload,
   SocketOrderAssignedPayload,
-  GeoPoint,
+  SocketBidCounterClientPayload,
 } from '@plataforma/shared';
+
+interface CourierSubmittedBidState {
+  bidId: string;
+  amount: number;
+  lastOfferedBy: 'COURIER' | 'CLIENT';
+  clientName?: string;
+}
 
 export default function CourierHomeScreen() {
   const router = useRouter();
@@ -44,12 +52,19 @@ export default function CourierHomeScreen() {
     locationTracker.getCachedLocation()
   );
   const [bgGpsGranted, setBgGpsGranted] = useState<boolean>(true);
-  const [submittedBids, setSubmittedBids] = useState<Record<string, number>>({});
+  const [isAvailable, setIsAvailable] = useState<boolean>(() => appStorage.getItem('courier_is_online') !== 'false');
+  const [togglingAvailability, setTogglingAvailability] = useState<boolean>(false);
+  const [submittedBids, setSubmittedBids] = useState<Record<string, CourierSubmittedBidState>>({});
   const [locatingGps, setLocatingGps] = useState(false);
   const [previewOrder, setPreviewOrder] = useState<SocketOrderNewAvailablePayload | null>(null);
   const lastChatMsgIdRef = useRef<string | null>(null);
   const chatModalVisibleRef = useRef(false);
   const selectedOrderIdForChatRef = useRef<string | null>(null);
+  const isAvailableRef = useRef<boolean>(isAvailable);
+
+  useEffect(() => {
+    isAvailableRef.current = isAvailable;
+  }, [isAvailable]);
 
   // Modo Oscuro (Feature 7)
   const [darkMode, setDarkMode] = useState(false);
@@ -123,6 +138,57 @@ export default function CourierHomeScreen() {
     }
   };
 
+  // Cambiar disponibilidad en tiempo real (solo los conductores disponibles reciben ofertas)
+  const handleToggleAvailability = async () => {
+    if (togglingAvailability) return;
+    const nextOnline = !isAvailable;
+    setTogglingAvailability(true);
+    try {
+      await api.patch('/api/orders/courier/availability', { isOnline: nextOnline });
+      setIsAvailable(nextOnline);
+      isAvailableRef.current = nextOnline;
+      appStorage.setItem('courier_is_online', nextOnline ? 'true' : 'false');
+
+      const socket = getSocket();
+      if (socket.connected) {
+        socket.emit(SOCKET_EVENTS.COURIER_AVAILABILITY, { isOnline: nextOnline });
+      }
+
+      if (nextOnline) {
+        locationTracker.startTracking(activeOrders.map((o) => o.id));
+        const res = await api.get<SocketOrderNewAvailablePayload[]>('/api/orders/available');
+        if (Array.isArray(res.data)) {
+          setAvailableOrders(res.data);
+          markOrderIdsAsSeen(res.data.map((o) => o.orderId));
+        }
+        setActiveNotification({
+          id: 'availability_status',
+          updatedAt: Date.now(),
+          type: 'STATUS',
+          title: '🟢 ¡Estás Disponible!',
+          message: 'Ahora recibirás ofertas y alertas de servicios en tiempo real.',
+        });
+      } else {
+        if (activeOrders.length === 0) {
+          locationTracker.stopTracking(true).catch(() => {});
+        }
+        setActiveNotification({
+          id: 'availability_status',
+          updatedAt: Date.now(),
+          type: 'INFO',
+          title: '⚫ Modo No Disponible',
+          message: 'Dejarás de recibir nuevas ofertas hasta que vuelvas a activarte.',
+        });
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'No se pudo cambiar tu disponibilidad';
+      if (Platform.OS === 'web') alert(msg);
+      else Alert.alert('Error', msg);
+    } finally {
+      setTogglingAvailability(false);
+    }
+  };
+
   // Verificación de actualización disponible (se ejecuta únicamente 1 vez por sesión)
   useEffect(() => {
     if (versionService.isDismissedForSession()) return;
@@ -158,37 +224,93 @@ export default function CourierHomeScreen() {
       }
     });
 
-    // Cargar órdenes disponibles en la zona
-    api
-      .get<SocketOrderNewAvailablePayload[]>('/api/orders/available')
-      .then((res) => {
+    const syncCourierState = async () => {
+      try {
+        const availRes = await api.get<{ isOnline: boolean }>('/api/orders/courier/availability');
+        if (isMounted && typeof availRes.data?.isOnline === 'boolean') {
+          setIsAvailable(availRes.data.isOnline);
+          isAvailableRef.current = availRes.data.isOnline;
+          appStorage.setItem('courier_is_online', availRes.data.isOnline ? 'true' : 'false');
+        }
+      } catch {
+        // Usar estado en memoria si falla consulta de disponibilidad
+      }
+
+      try {
+        const res = await api.get<SocketOrderNewAvailablePayload[]>('/api/orders/available');
         if (isMounted && Array.isArray(res.data)) {
           setAvailableOrders(res.data);
+          markOrderIdsAsSeen(res.data.map((o) => o.orderId));
+          // Hidratar ofertas previas enviadas por el conductor y contraofertas del cliente
+          const restoredBids: Record<string, CourierSubmittedBidState> = {};
+          res.data.forEach((o) => {
+            if (o.myBid) {
+              restoredBids[o.orderId] = {
+                bidId: o.myBid.bidId,
+                amount: o.myBid.bidAmount,
+                lastOfferedBy: o.myBid.lastOfferedBy || 'COURIER',
+              };
+            }
+          });
+          setSubmittedBids((prev) => ({ ...prev, ...restoredBids }));
         }
-      })
-      .catch((err) => console.warn('Error cargando órdenes disponibles:', err));
+      } catch (err) {
+        console.warn('Error cargando órdenes disponibles:', err);
+      }
 
-    // Cargar órdenes activas previas asignadas al conductor (Persistencia ante recarga)
-    api
-      .get<ServiceOrder[]>('/api/orders/my-active')
-      .then((res) => {
-        if (isMounted && Array.isArray(res.data) && res.data.length > 0) {
-          setActiveOrders(res.data);
-          const socket = getSocket();
-          res.data.forEach((o) => socket.emit('order:join', o.id));
-          locationTracker.startTracking(res.data.map((o) => o.id));
+      try {
+        const activeRes = await api.get<ServiceOrder[]>('/api/orders/my-active');
+        if (isMounted && Array.isArray(activeRes.data)) {
+          setActiveOrders(activeRes.data);
+          if (activeRes.data.length > 0) {
+            activeRes.data.forEach((o) => joinOrderRoom(o.id));
+            locationTracker.startTracking(activeRes.data.map((o) => o.id));
+          }
         }
-      })
-      .catch((err) => console.warn('No hay órdenes activas asignadas:', err));
+      } catch (err) {
+        console.warn('No hay órdenes activas asignadas:', err);
+      }
+    };
+
+    syncCourierState();
 
     const socket = getSocket();
 
+    // Resincronizar inmediatamente al reconectar socket o al volver a primer plano
+    const unsubReconnect = onSocketConnect(() => {
+      syncCourierState();
+    });
+
+    const appStateSub =
+      Platform.OS !== 'web'
+        ? AppState.addEventListener('change', (state) => {
+            if (state === 'active') {
+              syncCourierState();
+            }
+          })
+        : null;
+
+    // Sondeo de respaldo ligero cada 12s solo mientras el socket no esté conectado (garantiza sincronización APK/PWA)
+    const syncFallbackInterval = setInterval(() => {
+      if (isAvailableRef.current && !getSocket().connected) {
+        syncCourierState();
+      }
+    }, 12000);
+
+    const handleAvailabilityUpdated = (data: { isOnline: boolean }) => {
+      setIsAvailable(Boolean(data?.isOnline));
+      isAvailableRef.current = Boolean(data?.isOnline);
+      appStorage.setItem('courier_is_online', data?.isOnline ? 'true' : 'false');
+    };
+
     const handleNewOrder = (order: SocketOrderNewAvailablePayload) => {
+      if (!isAvailableRef.current) return;
+      markOrderIdsAsSeen([order.orderId]);
       setAvailableOrders((prev) => {
         const next = [order, ...prev.filter((o) => o.orderId !== order.orderId)];
         const count = next.length;
         const formattedPrice = Number(order.offeredPrice || 0).toLocaleString('es-CO');
-        const bodyText = `${formatServiceType(order.serviceType)} en ${order.originAddress || 'tu zona'} • $${formattedPrice} COP`;
+        const bodyText = `${formatServiceType(order.serviceType)}: ${order.originAddress || 'Recogida'} → ${order.destinationAddress || 'Entrega'} • $${formattedPrice} COP`;
 
         // Agrupar notificaciones bajo un solo ID estable (sin parpadeo ni avalancha de alertas)
         setActiveNotification({
@@ -209,6 +331,34 @@ export default function CourierHomeScreen() {
         });
 
         return next;
+      });
+    };
+
+    const handleClientCounterBid = (payload: SocketBidCounterClientPayload) => {
+      if (payload.courierId !== user?.id) return;
+      setSubmittedBids((prev) => ({
+        ...prev,
+        [payload.orderId]: {
+          bidId: payload.bidId,
+          amount: Number(payload.counterAmount),
+          lastOfferedBy: 'CLIENT',
+          clientName: payload.clientName,
+        },
+      }));
+      const formatted = Number(payload.counterAmount || 0).toLocaleString('es-CO');
+      setActiveNotification({
+        id: `counter_${payload.orderId}`,
+        updatedAt: Date.now(),
+        type: 'BID',
+        title: '💬 ¡Contraoferta del Cliente!',
+        message: `${payload.clientName || 'El cliente'} propone $${formatted} COP. ¡Acepta o modifica tu tarifa!`,
+      });
+      notificationService.showSystemNotification({
+        title: '💬 ¡Contraoferta del Cliente!',
+        body: `${payload.clientName || 'El cliente'} propone $${formatted} COP. ¡Acepta o contraoferta!`,
+        sound: true,
+        groupKey: `counter_${payload.orderId}`,
+        data: { orderId: payload.orderId, bidId: payload.bidId, type: 'BID_COUNTER_CLIENT' },
       });
     };
 
@@ -276,7 +426,7 @@ export default function CourierHomeScreen() {
               return next;
             });
             // 1. Unirse a la sala socket de la orden
-            socket.emit('order:join', payload.orderId);
+            joinOrderRoom(payload.orderId);
             // 2. Iniciar rastreo de ubicación de inmediato
             locationTracker.startTracking([payload.orderId]);
             // 3. Emitir notificación agrupada (primer plano: banner limpio; segundo plano: nativa del SO)
@@ -336,7 +486,9 @@ export default function CourierHomeScreen() {
       }
     };
 
+    socket.on(SOCKET_EVENTS.COURIER_AVAILABILITY_UPDATED, handleAvailabilityUpdated);
     socket.on(SOCKET_EVENTS.ORDER_NEW_AVAILABLE, handleNewOrder);
+    socket.on(SOCKET_EVENTS.BID_COUNTER_CLIENT, handleClientCounterBid);
     socket.on(SOCKET_EVENTS.ORDER_CORRIDOR_ALERT, handleCorridorAlert);
     socket.on(SOCKET_EVENTS.ORDER_CANCELLED, handleOrderCancelled);
     socket.on(SOCKET_EVENTS.ORDER_TAKEN, handleOrderTaken);
@@ -345,7 +497,12 @@ export default function CourierHomeScreen() {
 
     return () => {
       isMounted = false;
+      unsubReconnect();
+      appStateSub?.remove();
+      clearInterval(syncFallbackInterval);
+      socket.off(SOCKET_EVENTS.COURIER_AVAILABILITY_UPDATED, handleAvailabilityUpdated);
       socket.off(SOCKET_EVENTS.ORDER_NEW_AVAILABLE, handleNewOrder);
+      socket.off(SOCKET_EVENTS.BID_COUNTER_CLIENT, handleClientCounterBid);
       socket.off(SOCKET_EVENTS.ORDER_CORRIDOR_ALERT, handleCorridorAlert);
       socket.off(SOCKET_EVENTS.ORDER_CANCELLED, handleOrderCancelled);
       socket.off(SOCKET_EVENTS.ORDER_TAKEN, handleOrderTaken);
@@ -379,26 +536,71 @@ export default function CourierHomeScreen() {
     }
   };
 
-  // Enviar oferta o contraoferta
+  // Enviar oferta, contraoferta o MODIFICAR una oferta ya enviada
   const handleSubmitBid = async (orderId: string, offeredPrice: number) => {
     setLoadingAction(true);
     try {
-      await api.post('/api/bids', {
+      const res = await api.post('/api/bids', {
         orderId,
         bidAmount: offeredPrice,
         etaMinutes: 10,
       });
-      setSubmittedBids((prev) => ({ ...prev, [orderId]: offeredPrice }));
+      const bidId = res.data?.id || submittedBids[orderId]?.bidId || `bid_${orderId}`;
+      const isUpdate = Boolean(res.data?.isUpdate || submittedBids[orderId]);
+
+      setSubmittedBids((prev) => ({
+        ...prev,
+        [orderId]: {
+          bidId,
+          amount: offeredPrice,
+          lastOfferedBy: 'COURIER',
+        },
+      }));
       setActiveNotification({
-        id: `bid_sent_${Date.now()}`,
+        id: `bid_sent_${orderId}`,
+        updatedAt: Date.now(),
         type: 'STATUS',
-        title: '⏳ ¡Oferta Enviada!',
-        message: `El cliente está evaluando tu propuesta de $${offeredPrice.toLocaleString()} COP.`,
+        title: isUpdate ? '🔄 ¡Oferta Modificada!' : '⏳ ¡Oferta Enviada!',
+        message: `El cliente recibió en tiempo real tu tarifa de $${offeredPrice.toLocaleString('es-CO')} COP.`,
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'No se pudo enviar la oferta';
       if (Platform.OS === 'web') alert(`Error: ${msg}`);
       else Alert.alert('Error', msg);
+    } finally {
+      setLoadingAction(false);
+    }
+  };
+
+  // Aceptar directamente una contraoferta enviada por el cliente
+  const handleAcceptClientCounter = async (orderId: string, bidId: string) => {
+    setLoadingAction(true);
+    try {
+      await api.post('/api/bids/accept-counter', { orderId, bidId });
+      setCounterOfferOrderId(null);
+      setAvailableOrders((prev) => prev.filter((o) => o.orderId !== orderId));
+      setSubmittedBids((prev) => {
+        const next = { ...prev };
+        delete next[orderId];
+        return next;
+      });
+      const orderRes = await api.get<ServiceOrder>(`/api/orders/${orderId}`);
+      if (orderRes.data) {
+        setActiveOrders((prev) => [orderRes.data, ...prev.filter((o) => o.id !== orderId)]);
+        joinOrderRoom(orderRes.data.id);
+        locationTracker.startTracking([orderRes.data.id]);
+      }
+      setActiveNotification({
+        id: `assigned_${orderId}`,
+        updatedAt: Date.now(),
+        type: 'STATUS',
+        title: '🎉 ¡Contraoferta Aceptada!',
+        message: 'El servicio quedó asignado. Dirígete al punto de recogida.',
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'No se pudo aceptar la contraoferta';
+      if (Platform.OS === 'web') alert(msg);
+      else Alert.alert('Aviso', msg);
     } finally {
       setLoadingAction(false);
     }
@@ -507,16 +709,43 @@ export default function CourierHomeScreen() {
               <Text className="text-white font-black text-base tracking-tight">
                 ⚡ DOMY CONDUCTOR
               </Text>
-              <TouchableOpacity
-                onPress={() => setRatingsModalVisible(true)}
-                className="flex-row items-center gap-1.5 mt-0.5 active:opacity-75"
-              >
-                <View className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                <Text className="text-[11px] text-slate-300">Radar Activo •</Text>
-                <Text className="text-[11px] text-amber-300 font-bold">
-                  ⭐ {Number(user?.ratingAvg || 5.0).toFixed(1)}
-                </Text>
-              </TouchableOpacity>
+              <View className="flex-row items-center gap-2 mt-0.5">
+                <TouchableOpacity
+                  onPress={handleToggleAvailability}
+                  disabled={togglingAvailability}
+                  className={`flex-row items-center gap-1.5 px-2.5 py-0.5 rounded-full border ${
+                    isAvailable
+                      ? 'bg-emerald-500/25 border-emerald-400/60'
+                      : 'bg-slate-700/80 border-slate-500'
+                  }`}
+                >
+                  <View
+                    className={`w-2 h-2 rounded-full ${
+                      isAvailable ? 'bg-emerald-400' : 'bg-rose-400'
+                    }`}
+                  />
+                  <Text
+                    className={`text-[11px] font-extrabold ${
+                      isAvailable ? 'text-emerald-200' : 'text-slate-300'
+                    }`}
+                  >
+                    {togglingAvailability
+                      ? '...'
+                      : isAvailable
+                      ? 'Disponible'
+                      : 'No disponible'}
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  onPress={() => setRatingsModalVisible(true)}
+                  className="active:opacity-75"
+                >
+                  <Text className="text-[11px] text-amber-300 font-bold">
+                    ⭐ {Number(user?.ratingAvg || 5.0).toFixed(1)}
+                  </Text>
+                </TouchableOpacity>
+              </View>
             </View>
           </View>
 
@@ -805,7 +1034,24 @@ export default function CourierHomeScreen() {
           )}
         </View>
 
-        {processedOrders.length === 0 ? (
+        {!isAvailable ? (
+          <View className={`border rounded-3xl p-8 items-center shadow-sm ${darkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'}`}>
+            <Text className="text-3xl mb-2">⏸️</Text>
+            <Text className={`text-sm font-bold text-center mb-1 ${darkMode ? 'text-white' : 'text-slate-800'}`}>
+              Estás marcado como No Disponible
+            </Text>
+            <Text className="text-xs text-center text-slate-400 mb-4">
+              No recibirás notificaciones ni ofertas nuevas hasta que actives tu estado Disponible.
+            </Text>
+            <Button
+              title="🟢 Activar Disponible Ahora"
+              variant="primary"
+              onPress={handleToggleAvailability}
+              loading={togglingAvailability}
+              className="px-6 py-2.5"
+            />
+          </View>
+        ) : processedOrders.length === 0 ? (
           <View className={`border rounded-3xl p-8 items-center shadow-sm ${darkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'}`}>
             <Text className="text-3xl mb-2">📡</Text>
             <Text className={`text-sm font-bold text-center mb-1 ${darkMode ? 'text-white' : 'text-slate-700'}`}>
@@ -830,13 +1076,18 @@ export default function CourierHomeScreen() {
         ) : (
           processedOrders.map((order) => {
             const hasSubmitted = submittedBids[order.orderId];
+            const isEditingCounter = counterOfferOrderId === order.orderId;
             const isDestMatch = targetDestination ? checkDestMatch(order.destinationAddress, targetDestination) : false;
 
             return (
               <View
                 key={order.orderId}
                 className={`border rounded-3xl p-5 mb-3 shadow-sm ${
-                  isDestMatch
+                  hasSubmitted?.lastOfferedBy === 'CLIENT'
+                    ? darkMode
+                      ? 'bg-slate-900 border-primary shadow-orange-950'
+                      : 'bg-orange-50/40 border-primary shadow-orange-100'
+                    : isDestMatch
                     ? darkMode
                       ? 'bg-slate-900 border-emerald-500 shadow-emerald-950'
                       : 'bg-emerald-50/50 border-emerald-400 shadow-emerald-100'
@@ -865,15 +1116,15 @@ export default function CourierHomeScreen() {
                     </Text>
                   </View>
                   <Text className="text-lg font-black text-primary">
-                    ${order.offeredPrice?.toLocaleString()} COP
+                    ${order.offeredPrice?.toLocaleString('es-CO')} COP
                   </Text>
                 </View>
 
                 <Text className={`text-xs mb-1 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
-                  De: <Text className={`font-medium ${darkMode ? 'text-slate-200' : 'text-slate-800'}`}>{order.originAddress}</Text>
+                  📍 Desde (Recogida): <Text className={`font-semibold ${darkMode ? 'text-slate-200' : 'text-slate-800'}`}>{order.originAddress}</Text>
                 </Text>
                 <Text className={`text-xs font-semibold mb-2 ${darkMode ? 'text-slate-300' : 'text-slate-800'}`}>
-                  A: <Text className={`font-bold ${darkMode ? 'text-white' : 'text-slate-900'}`}>{order.destinationAddress}</Text>
+                  🏁 Hasta (Entrega): <Text className={`font-bold ${darkMode ? 'text-white' : 'text-slate-900'}`}>{order.destinationAddress}</Text>
                 </Text>
 
                 {/* Botón para previsualizar ruta en el mapa antes de aceptar */}
@@ -906,23 +1157,12 @@ export default function CourierHomeScreen() {
                   </Text>
                 ) : null}
 
-                {/* Si ya envió oferta para este pedido */}
-                {hasSubmitted ? (
-                  <View className="bg-amber-50 border border-amber-200 rounded-2xl p-3 flex-row items-center justify-between">
-                    <View>
-                      <Text className="text-xs font-bold text-amber-900">
-                        ⏳ Oferta de ${hasSubmitted.toLocaleString()} COP enviada
-                      </Text>
-                      <Text className="text-[11px] text-amber-700">
-                        Esperando que el cliente la evalúe...
-                      </Text>
-                    </View>
-                  </View>
-                ) : counterOfferOrderId === order.orderId ? (
+                {/* Editor de oferta / modificación / contraoferta */}
+                {isEditingCounter ? (
                   <View className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 mt-1">
                     <View className="flex-row items-center justify-between mb-2">
                       <Text className="text-xs font-black text-slate-800">
-                        Tu Contraoferta (Tarifa Base: ${order.offeredPrice.toLocaleString('es-CO')} COP):
+                        {hasSubmitted ? 'Modificar Tu Oferta' : 'Tu Contraoferta'} (Base: ${order.offeredPrice.toLocaleString('es-CO')} COP):
                       </Text>
                       <TouchableOpacity
                         onPress={() => setCounterOfferOrderId(null)}
@@ -932,13 +1172,14 @@ export default function CourierHomeScreen() {
                       </TouchableOpacity>
                     </View>
 
-                    {/* Chips de sugerencias rápidas: +$500 (Sugerido), +$1.000, +$2.000, +$3.000 */}
+                    {/* Chips de sugerencias rápidas */}
                     <Text className="text-[10px] text-slate-500 font-bold mb-1.5 uppercase">
-                      Incrementos rápidos recomendados:
+                      Ajustes rápidos sobre la tarifa:
                     </Text>
                     <View className="flex-row items-center gap-1.5 mb-2.5 flex-wrap">
                       {[500, 1000, 2000, 3000].map((addAmount) => {
-                        const totalAmount = order.offeredPrice + addAmount;
+                        const baseRef = hasSubmitted?.amount || order.offeredPrice;
+                        const totalAmount = baseRef + addAmount;
                         const isSelected = customCounterOffer === totalAmount.toString();
                         return (
                           <TouchableOpacity
@@ -974,7 +1215,7 @@ export default function CourierHomeScreen() {
                     {/* Input para valor personalizado */}
                     <View className="mb-2.5">
                       <Input
-                        label="O escribe el valor total que deseas cobrar ($ COP)"
+                        label="Escribe el valor total que deseas cobrar ($ COP)"
                         keyboardType="numeric"
                         value={
                           customCounterOffer
@@ -990,15 +1231,15 @@ export default function CourierHomeScreen() {
                     </View>
 
                     <Button
-                      title={`Enviar Contraoferta: $${(
+                      title={`${hasSubmitted ? 'Actualizar Oferta' : 'Enviar Contraoferta'}: $${(
                         parseInt(customCounterOffer.replace(/\D/g, '') || '0', 10)
                       ).toLocaleString('es-CO')} COP 🚀`}
                       variant="primary"
                       onPress={() => {
                         const finalAmount = parseInt(customCounterOffer.replace(/\D/g, ''), 10);
-                        if (isNaN(finalAmount) || finalAmount <= 0) {
-                          if (Platform.OS === 'web') alert('Por favor ingresa un monto válido');
-                          else Alert.alert('Aviso', 'Por favor ingresa un monto válido');
+                        if (isNaN(finalAmount) || finalAmount < 1000) {
+                          if (Platform.OS === 'web') alert('Por favor ingresa un monto válido (mínimo $1.000 COP)');
+                          else Alert.alert('Aviso', 'Por favor ingresa un monto válido (mínimo $1.000 COP)');
                           return;
                         }
                         handleSubmitBid(order.orderId, finalAmount);
@@ -1008,6 +1249,56 @@ export default function CourierHomeScreen() {
                       className="py-2.5"
                     />
                   </View>
+                ) : hasSubmitted ? (
+                  hasSubmitted.lastOfferedBy === 'CLIENT' ? (
+                    <View className="bg-orange-50 border-2 border-primary rounded-2xl p-3.5">
+                      <Text className="text-xs font-black text-orange-900">
+                        🔥 ¡El cliente contraofertó ${hasSubmitted.amount.toLocaleString('es-CO')} COP!
+                      </Text>
+                      <Text className="text-[11px] text-orange-700 mt-0.5 mb-3">
+                        Puedes aceptar esta tarifa para iniciar ya, o enviar una nueva propuesta.
+                      </Text>
+                      <View className="flex-row gap-2">
+                        <Button
+                          title={`✅ Aceptar ($${hasSubmitted.amount.toLocaleString('es-CO')})`}
+                          variant="primary"
+                          onPress={() => handleAcceptClientCounter(order.orderId, hasSubmitted.bidId)}
+                          loading={loadingAction}
+                          className="flex-1 py-2"
+                        />
+                        <Button
+                          title="💬 Contraofertar"
+                          variant="outline"
+                          onPress={() => {
+                            setCounterOfferOrderId(order.orderId);
+                            setCustomCounterOffer((hasSubmitted.amount + 500).toString());
+                          }}
+                          loading={loadingAction}
+                          className="flex-1 py-2"
+                        />
+                      </View>
+                    </View>
+                  ) : (
+                    <View className="bg-amber-50 border border-amber-200 rounded-2xl p-3 flex-row items-center justify-between gap-2">
+                      <View className="flex-1">
+                        <Text className="text-xs font-bold text-amber-900">
+                          ⏳ Tu oferta: ${hasSubmitted.amount.toLocaleString('es-CO')} COP
+                        </Text>
+                        <Text className="text-[11px] text-amber-700">
+                          Esperando respuesta o contraoferta del cliente...
+                        </Text>
+                      </View>
+                      <TouchableOpacity
+                        onPress={() => {
+                          setCounterOfferOrderId(order.orderId);
+                          setCustomCounterOffer(hasSubmitted.amount.toString());
+                        }}
+                        className="bg-white border border-amber-400 px-3 py-1.5 rounded-xl active:bg-amber-100"
+                      >
+                        <Text className="text-xs font-extrabold text-amber-900">✏️ Modificar</Text>
+                      </TouchableOpacity>
+                    </View>
+                  )
                 ) : (
                   <View className="flex-row gap-2">
                     {order.serviceType === 'ERRAND' ? (

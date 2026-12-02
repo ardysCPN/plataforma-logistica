@@ -73,6 +73,18 @@ export const acceptBidSchema = z.object({
 });
 export type AcceptBidInput = z.infer<typeof acceptBidSchema>;
 
+export const clientCounterBidSchema = z.object({
+  orderId: z.string().uuid('ID de orden inválido'),
+  bidId: z.string().uuid('ID de oferta inválido'),
+  counterAmount: z.number().min(1000, 'La contraoferta debe ser mayor o igual a $1.000 COP'),
+});
+export type ClientCounterBidInput = z.infer<typeof clientCounterBidSchema>;
+
+export const courierAvailabilitySchema = z.object({
+  isOnline: z.boolean(),
+});
+export type CourierAvailabilityInput = z.infer<typeof courierAvailabilitySchema>;
+
 // 5. Cierre con PIN OTP
 export const verifyOtpSchema = z.object({
   orderId: z.string().uuid('ID de orden inválido'),

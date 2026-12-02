@@ -1,5 +1,5 @@
 import { db } from '../../config/database';
-import { CreateBidInput, AcceptBidInput, OrderBid } from '@plataforma/shared';
+import { CreateBidInput, AcceptBidInput, ClientCounterBidInput, OrderBid } from '@plataforma/shared';
 import { socketEvents } from '../../sockets/socket.manager';
 import { pushNotificationService } from '../../services/pushNotification.service';
 
@@ -49,17 +49,43 @@ export const biddingService = {
       throw new Error('La orden ya no está disponible para recibir ofertas');
     }
 
-    // 3. Insertar o actualizar oferta del conductor para esta orden
-    const res = await db.query(
-      `INSERT INTO order_bids (order_id, courier_id, bid_amount, eta_minutes, status)
-       VALUES ($1, $2, $3, $4, 'PENDING')
-       RETURNING id, order_id as "orderId", courier_id as "courierId",
-                 bid_amount as "bidAmount", eta_minutes as "etaMinutes",
-                 status, created_at as "createdAt"`,
-      [input.orderId, courierId, input.bidAmount, input.etaMinutes || 10]
+    // 3. Insertar o MODIFICAR la oferta existente del conductor para esta orden (permite negociar/ajustar tarifa)
+    const existingBidRes = await db.query(
+      `SELECT id FROM order_bids WHERE order_id = $1 AND courier_id = $2 AND status = 'PENDING' LIMIT 1`,
+      [input.orderId, courierId]
     );
 
-    const newBid = res.rows[0];
+    let newBid: any;
+    let isUpdate = false;
+
+    if (existingBidRes.rows.length > 0) {
+      isUpdate = true;
+      const updateRes = await db.query(
+        `UPDATE order_bids
+         SET bid_amount = $1,
+             eta_minutes = COALESCE($2, eta_minutes),
+             last_offered_by = 'COURIER',
+             updated_at = NOW()
+         WHERE id = $3
+         RETURNING id, order_id as "orderId", courier_id as "courierId",
+                   bid_amount as "bidAmount", eta_minutes as "etaMinutes",
+                   status, last_offered_by as "lastOfferedBy",
+                   created_at as "createdAt", updated_at as "updatedAt"`,
+        [input.bidAmount, input.etaMinutes || 10, existingBidRes.rows[0].id]
+      );
+      newBid = updateRes.rows[0];
+    } else {
+      const insertRes = await db.query(
+        `INSERT INTO order_bids (order_id, courier_id, bid_amount, eta_minutes, status, last_offered_by, updated_at)
+         VALUES ($1, $2, $3, $4, 'PENDING', 'COURIER', NOW())
+         RETURNING id, order_id as "orderId", courier_id as "courierId",
+                   bid_amount as "bidAmount", eta_minutes as "etaMinutes",
+                   status, last_offered_by as "lastOfferedBy",
+                   created_at as "createdAt", updated_at as "updatedAt"`,
+        [input.orderId, courierId, input.bidAmount, input.etaMinutes || 10]
+      );
+      newBid = insertRes.rows[0];
+    }
 
     // Emitir Socket en vivo directamente al cliente que publicó la orden
     socketEvents.emitBidReceived(orderRes.rows[0].clientId, {
@@ -75,12 +101,15 @@ export const biddingService = {
       vehicleColor: courier.vehicleColor || null,
       bidAmount: Number(input.bidAmount),
       etaMinutes: input.etaMinutes || 10,
+      lastOfferedBy: 'COURIER',
+      isUpdate,
       createdAt: newBid.createdAt,
+      updatedAt: newBid.updatedAt || new Date().toISOString(),
     });
 
     pushNotificationService
       .sendToUser(orderRes.rows[0].clientId, {
-        title: '💰 ¡Nueva oferta de conductor!',
+        title: isUpdate ? '🔄 ¡Conductor actualizó su oferta!' : '💰 ¡Nueva oferta de conductor!',
         body: `${courier.fullName} ofrece $${Number(input.bidAmount || 0).toLocaleString('es-CO')} COP`,
         channelId: 'domy_alerts',
         ttl: 300,
@@ -88,7 +117,241 @@ export const biddingService = {
       })
       .catch(() => {});
 
-    return newBid;
+    return {
+      ...newBid,
+      bidAmount: Number(newBid.bidAmount),
+      isUpdate,
+    };
+  },
+
+  async counterOfferBidByClient(clientId: string, input: ClientCounterBidInput) {
+    // 1. Validar que la orden pertenezca al cliente y siga en SEARCHING
+    const orderRes = await db.query(
+      `SELECT so.id, so.client_id as "clientId", so.status, u.full_name as "clientName"
+       FROM service_orders so
+       JOIN users u ON so.client_id = u.id
+       WHERE so.id = $1`,
+      [input.orderId]
+    );
+
+    if (orderRes.rows.length === 0) {
+      throw new Error('Orden no encontrada');
+    }
+
+    const order = orderRes.rows[0];
+    if (order.clientId !== clientId) {
+      throw new Error('Solo el cliente dueño de la solicitud puede contraofertar');
+    }
+    if (order.status !== 'SEARCHING') {
+      throw new Error('La orden ya no está abierta para negociación');
+    }
+
+    // 2. Validar oferta del conductor
+    const bidRes = await db.query(
+      `SELECT ob.id, ob.courier_id as "courierId", ob.bid_amount as "bidAmount", ob.eta_minutes as "etaMinutes",
+              ob.status, ob.created_at as "createdAt",
+              u.full_name as "courierName", u.rating_avg as "courierRating", u.avatar_url as "courierAvatarUrl",
+              cp.vehicle_type as "vehicleType", cp.vehicle_plate as "vehiclePlate",
+              cp.vehicle_model as "vehicleModel", cp.vehicle_color as "vehicleColor"
+       FROM order_bids ob
+       JOIN users u ON ob.courier_id = u.id
+       JOIN courier_profiles cp ON u.id = cp.user_id
+       WHERE ob.id = $1 AND ob.order_id = $2`,
+      [input.bidId, input.orderId]
+    );
+
+    if (bidRes.rows.length === 0) {
+      throw new Error('Oferta no encontrada');
+    }
+
+    const bid = bidRes.rows[0];
+    if (bid.status !== 'PENDING') {
+      throw new Error('Esta oferta ya no está disponible para contraofertar');
+    }
+
+    const previousAmount = Number(bid.bidAmount);
+    const updatedRes = await db.query(
+      `UPDATE order_bids
+       SET bid_amount = $1, last_offered_by = 'CLIENT', updated_at = NOW()
+       WHERE id = $2
+       RETURNING id, order_id as "orderId", courier_id as "courierId", bid_amount as "bidAmount",
+                 last_offered_by as "lastOfferedBy", updated_at as "updatedAt"`,
+      [input.counterAmount, bid.id]
+    );
+
+    const updated = updatedRes.rows[0];
+    const updatedAt = updated.updatedAt || new Date().toISOString();
+
+    // Emitir contraoferta en tiempo real directo al conductor
+    socketEvents.emitBidCounterClient(bid.courierId, input.orderId, {
+      bidId: bid.id,
+      orderId: input.orderId,
+      courierId: bid.courierId,
+      clientId,
+      clientName: order.clientName || 'Cliente',
+      counterAmount: Number(input.counterAmount),
+      previousAmount,
+      updatedAt,
+    });
+
+    // Sincronizar también en las sesiones del cliente
+    socketEvents.emitBidReceived(clientId, {
+      bidId: bid.id,
+      orderId: input.orderId,
+      courierId: bid.courierId,
+      courierName: bid.courierName,
+      courierRating: Number(bid.courierRating || 5.0),
+      courierAvatarUrl: bid.courierAvatarUrl || null,
+      vehicleType: bid.vehicleType,
+      vehiclePlate: bid.vehiclePlate,
+      vehicleModel: bid.vehicleModel || null,
+      vehicleColor: bid.vehicleColor || null,
+      bidAmount: Number(input.counterAmount),
+      etaMinutes: Number(bid.etaMinutes || 10),
+      lastOfferedBy: 'CLIENT',
+      isUpdate: true,
+      createdAt: bid.createdAt,
+      updatedAt,
+    });
+
+    pushNotificationService
+      .sendToUser(bid.courierId, {
+        title: '💬 ¡Contraoferta del cliente!',
+        body: `${order.clientName || 'El cliente'} te propone $${Number(input.counterAmount).toLocaleString('es-CO')} COP. ¡Acepta o contraoferta!`,
+        channelId: 'domy_alerts',
+        ttl: 300,
+        data: { type: 'BID_COUNTER_CLIENT', orderId: input.orderId, bidId: bid.id, groupKey: `counter_${input.orderId}` },
+      })
+      .catch(() => {});
+
+    return {
+      bidId: bid.id,
+      orderId: input.orderId,
+      courierId: bid.courierId,
+      bidAmount: Number(input.counterAmount),
+      lastOfferedBy: 'CLIENT' as const,
+      updatedAt,
+    };
+  },
+
+  async acceptClientCounterByCourier(courierId: string, input: AcceptBidInput) {
+    return db.transaction(async (client) => {
+      const orderRes = await client.query(
+        `SELECT id, client_id as "clientId", status FROM service_orders WHERE id = $1 FOR UPDATE`,
+        [input.orderId]
+      );
+
+      if (orderRes.rows.length === 0) {
+        throw new Error('Orden no encontrada');
+      }
+
+      const order = orderRes.rows[0];
+      if (order.status !== 'SEARCHING') {
+        throw new Error('La orden ya fue asignada o cancelada');
+      }
+
+      const bidRes = await client.query(
+        `SELECT id, courier_id as "courierId", bid_amount as "bidAmount", status, last_offered_by as "lastOfferedBy"
+         FROM order_bids
+         WHERE id = $1 AND order_id = $2 FOR UPDATE`,
+        [input.bidId, input.orderId]
+      );
+
+      if (bidRes.rows.length === 0) {
+        throw new Error('Oferta no encontrada');
+      }
+
+      const bid = bidRes.rows[0];
+      if (bid.courierId !== courierId) {
+        throw new Error('Esta oferta no te pertenece');
+      }
+      if (bid.status !== 'PENDING') {
+        throw new Error('La oferta ya no está pendiente');
+      }
+      if (bid.lastOfferedBy !== 'CLIENT') {
+        throw new Error('Debes esperar la respuesta o contraoferta del cliente para aceptar directamente');
+      }
+
+      await client.query(`UPDATE order_bids SET status = 'ACCEPTED', updated_at = NOW() WHERE id = $1`, [bid.id]);
+      await client.query(
+        `UPDATE order_bids SET status = 'REJECTED', updated_at = NOW() WHERE order_id = $1 AND id != $2`,
+        [input.orderId, bid.id]
+      );
+
+      await client.query(
+        `UPDATE service_orders SET courier_id = $1, agreed_price = $2, status = 'ACCEPTED' WHERE id = $3`,
+        [courierId, bid.bidAmount, input.orderId]
+      );
+
+      await client.query(
+        `UPDATE courier_profiles SET active_orders_count = active_orders_count + 1 WHERE user_id = $1`,
+        [courierId]
+      );
+
+      const detailsRes = await client.query(
+        `SELECT u.full_name as "courierName", u.phone as "courierPhone", u.rating_avg as "ratingAvg",
+                u.avatar_url as "courierAvatarUrl", cp.vehicle_type as "vehicleType", cp.vehicle_plate as "vehiclePlate",
+                cp.vehicle_model as "vehicleModel", cp.vehicle_color as "vehicleColor",
+                uc.full_name as "clientName", uc.phone as "clientPhone"
+         FROM users u
+         JOIN courier_profiles cp ON u.id = cp.user_id
+         CROSS JOIN users uc
+         WHERE u.id = $1 AND uc.id = $2`,
+        [courierId, order.clientId]
+      );
+      const details = detailsRes.rows[0] || {};
+
+      const assignedPayload = {
+        orderId: input.orderId,
+        status: 'ACCEPTED' as const,
+        courier: {
+          id: courierId,
+          fullName: details.courierName || 'Conductor',
+          phone: details.courierPhone || '',
+          avatarUrl: details.courierAvatarUrl || null,
+          vehicleType: details.vehicleType || 'MOTO',
+          vehiclePlate: details.vehiclePlate || '',
+          vehicleModel: details.vehicleModel || null,
+          vehicleColor: details.vehicleColor || null,
+          ratingAvg: Number(details.ratingAvg || 5.0),
+        },
+        client: {
+          id: order.clientId,
+          fullName: details.clientName || 'Cliente',
+          phone: details.clientPhone || '',
+        },
+        agreedPrice: Number(bid.bidAmount),
+      };
+
+      socketEvents.emitOrderAssigned(input.orderId, assignedPayload);
+      socketEvents.emitOrderStatusChange(
+        input.orderId,
+        {
+          orderId: input.orderId,
+          newStatus: 'ACCEPTED',
+          updatedAt: new Date().toISOString(),
+        },
+        order.clientId,
+        courierId
+      );
+
+      pushNotificationService
+        .sendToUser(order.clientId, {
+          title: '🎉 ¡Conductor aceptó tu contraoferta!',
+          body: `${details.courierName || 'Tu conductor'} aceptó $${Number(bid.bidAmount).toLocaleString('es-CO')} COP y ya va en camino.`,
+          channelId: 'domy_alerts',
+          ttl: 600,
+          data: { type: 'ORDER_ASSIGNED', orderId: input.orderId, groupKey: `assigned_${input.orderId}` },
+        })
+        .catch(() => {});
+
+      return {
+        orderId: input.orderId,
+        courierId,
+        agreedPrice: Number(bid.bidAmount),
+        status: 'ACCEPTED',
+      };
+    });
   },
 
   async acceptBid(clientId: string, input: AcceptBidInput) {

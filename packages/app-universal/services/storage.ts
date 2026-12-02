@@ -20,6 +20,8 @@ const PERSISTED_KEYS = [
   'gps_permission_granted',
   'domy_sound_enabled',
   'expo_push_token',
+  'courier_is_online',
+  'seen_order_ids',
 ];
 
 const memoryStore: Record<string, string> = {};
