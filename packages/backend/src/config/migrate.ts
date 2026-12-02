@@ -183,6 +183,12 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS expo_push_token TEXT;
 -- 13. Columnas de Versión 1.0.11: Negociación Bidireccional de Ofertas y Contraofertas en Vivo
 ALTER TABLE order_bids ADD COLUMN IF NOT EXISTS last_offered_by VARCHAR(20) DEFAULT 'COURIER';
 ALTER TABLE order_bids ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+
+-- 14. Tabla de control de migraciones únicas (idempotentes)
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    id VARCHAR(80) PRIMARY KEY,
+    applied_at TIMESTAMPTZ DEFAULT NOW()
+);
 `;
 
 /**
@@ -287,23 +293,6 @@ async function seedInitialData(): Promise<void> {
        VALUES ($1, $2, 'TOPUP_CREDIT', 50000.00, 50000.00, 'Bono inicial de bienvenida para pruebas')`,
       [courierId, adminId]
     );
-
-    // 4. Servicio / Mandado Demo Inicial en estado SEARCHING para pruebas en mapa
-    await client.query(
-      `INSERT INTO service_orders (
-         client_id, service_type, status, origin_address, origin_point,
-         destination_address, destination_point, description_notes,
-         estimated_purchase_cost, offered_price, delivery_pin
-       )
-       VALUES (
-         $1, 'ERRAND', 'SEARCHING',
-         'Calle 72 # 10-34, Chapinero', ST_SetSRID(ST_MakePoint(-74.0573, 4.6565), 4326),
-         'Carrera 15 # 85-20, Chicó', ST_SetSRID(ST_MakePoint(-74.0538, 4.6710), 4326),
-         'Comprar medicamentos en Farmatodo y llevar recibo físico',
-         25000.00, 12000.00, '4829'
-       )`,
-      [clientId]
-    );
   });
 
   console.log('✨ Seed completado con éxito.');
@@ -313,6 +302,32 @@ async function seedInitialData(): Promise<void> {
   console.log('  👤 CLIENTE:   Celular: 3001111111 | Clave: Cliente2026!*   (cliente@adhsolutions.tech)');
   console.log('  🛵 CONDUCTOR: Celular: 3002222222 | Clave: Conductor2026!* (conductor@adhsolutions.tech)');
   console.log('────────────────────────────────────────────────────────────────────────');
+}
+
+/**
+ * Migración única solicitada para puesta en producción v1.0.12:
+ * Limpia todos los pedidos de prueba previos y tablas asociadas a órdenes,
+ * conservando intactos los usuarios, documentos KYC, saldos y recargas de billetera.
+ */
+async function runOneTimeProductionMigrations(): Promise<void> {
+  const migrationId = 'reset_orders_prod_v1_0_12';
+  const checkRes = await db.query(`SELECT id FROM schema_migrations WHERE id = $1`, [migrationId]);
+  if (checkRes.rows.length > 0) {
+    return;
+  }
+
+  console.log(`🧹 Ejecutando limpieza única de pedidos previos (${migrationId})...`);
+  await db.transaction(async (client) => {
+    await client.query(`UPDATE wallet_transactions SET order_id = NULL WHERE order_id IS NOT NULL`);
+    await client.query(`DELETE FROM pqr_tickets`);
+    await client.query(`DELETE FROM chat_messages`);
+    await client.query(`DELETE FROM order_bids`);
+    await client.query(`DELETE FROM order_ratings`);
+    await client.query(`DELETE FROM service_orders`);
+    await client.query(`UPDATE courier_profiles SET active_orders_count = 0`);
+    await client.query(`INSERT INTO schema_migrations (id) VALUES ($1) ON CONFLICT DO NOTHING`, [migrationId]);
+  });
+  console.log('✅ Pedidos limpiados desde cero correctamente (usuarios y billeteras conservados).');
 }
 
 /**
@@ -333,6 +348,7 @@ export async function initializeDatabase(): Promise<boolean> {
     console.log('✅ Esquema verificado / migrado correctamente.');
 
     await seedInitialData();
+    await runOneTimeProductionMigrations();
     return true;
   } catch (error) {
     console.error('❌ Error durante la auto-migración o seed inicial:', error);

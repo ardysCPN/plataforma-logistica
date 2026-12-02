@@ -223,21 +223,34 @@ export const AppDrawer: React.FC<AppDrawerProps> = ({
                   onPress={() => onOpenProfile && handleItemPress(onOpenProfile)}
                   activeOpacity={0.8}
                 >
-                  <Text className="text-white font-black text-lg" numberOfLines={1}>
-                    {user?.fullName || user?.name || 'Usuario'}
-                  </Text>
-                  <Text className="text-slate-300 text-xs mt-0.5">
+                  <View className="flex-row items-center gap-2">
+                    <Text className="text-white font-black text-lg flex-shrink" numberOfLines={1}>
+                      {user?.fullName || user?.name || 'Usuario'}
+                    </Text>
+                    {isCourier && (
+                      <View
+                        className="w-5 h-5 rounded-full bg-primary items-center justify-center border border-white/80"
+                        style={{ backgroundColor: '#FF6B00' }}
+                        accessibilityLabel="Cuenta verificada DOMY"
+                      >
+                        <Text className="text-white text-[10px] font-black">✓</Text>
+                      </View>
+                    )}
+                  </View>
+                  <Text className="text-slate-300 text-xs mt-0.5" numberOfLines={1}>
                     {user?.phone || user?.email || 'Cuenta Activa'}
                   </Text>
                 </TouchableOpacity>
 
                 <View className="flex-row items-center gap-2 mt-2">
-                  <View className="bg-emerald-500/20 px-2 py-0.5 rounded-full border border-emerald-500/40">
-                    <Text className="text-[11px] font-bold text-emerald-300">
-                      {isCourier ? '🛵 Conductor Verificado' : '👤 Cliente VIP'}
+                  <View className="bg-white/10 px-2.5 py-0.5 rounded-full border border-white/20">
+                    <Text className="text-[11px] font-bold text-slate-200">
+                      {isCourier ? '🛵 Conductor DOMY' : '👤 Cliente DOMY'}
                     </Text>
                   </View>
-                  <Text className="text-amber-400 text-xs font-bold">⭐ 5.0</Text>
+                  <Text className="text-amber-400 text-xs font-bold">
+                    ⭐ {Number(user?.ratingAvg || 5.0).toFixed(1)}
+                  </Text>
                 </View>
               </View>
 

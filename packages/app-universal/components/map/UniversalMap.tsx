@@ -48,6 +48,8 @@ interface UniversalMapProps {
    * Activa la vista de navegación 3D estilo Uber/Waze (cámara inclinada con flecha mirando al frente).
    */
   navigationMode?: boolean;
+  selectedOrderId?: string | null;
+  onOrderMarkerPress?: (orderId: string) => void;
   onMapClick?: (point: GeoPoint) => void;
   onRouteCalculated?: (coords: [number, number][]) => void;
   className?: string;
@@ -99,6 +101,7 @@ function buildNativeMapLibreHtml(initial: {
   userLocation?: GeoPoint | null;
   nearbyCouriers?: NearbyCourierMarker[];
   orderMarkers?: OrderMarker[];
+  selectedOrderId?: string | null;
   isSearching?: boolean;
 }) {
   const initialJson = JSON.stringify(initial);
@@ -262,13 +265,17 @@ function buildNativeMapLibreHtml(initial: {
       }
       if (markers[key]) {
         var el = markers[key].getElement();
-        if (el && el.innerHTML !== html) {
-          el.innerHTML = html;
+        if (el) {
+          el.style.transition = 'transform 1.1s cubic-bezier(0.25, 0.1, 0.25, 1)';
+          if (el.innerHTML !== html) {
+            el.innerHTML = html;
+          }
         }
         markers[key].setLngLat(lngLat);
       } else {
         var el = document.createElement('div');
         el.innerHTML = html;
+        el.style.transition = 'transform 1.1s cubic-bezier(0.25, 0.1, 0.25, 1)';
         markers[key] = new maplibregl.Marker({
           element: el,
           pitchAlignment: pitchAlignment || 'viewport',
@@ -454,8 +461,9 @@ function buildNativeMapLibreHtml(initial: {
           var k = 'nearby_' + c.id;
           activeNearbyKeys[k] = true;
           var icon = c.vehicleType === 'CAR' ? '🚗' : '🛵';
+          var rot = typeof c.bearing === 'number' ? c.bearing : 0;
           setMarker(k, [c.longitude, c.latitude],
-            '<div style="background:#1e293b;color:white;width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:14px;box-shadow:0 2px 6px rgba(0,0,0,0.3);border:1.5px solid #ff6b00;">' + icon + '</div>'
+            '<div style="background:#0F172A;color:white;width:32px;height:32px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:16px;box-shadow:0 3px 10px rgba(15,23,42,0.45);border:2px solid #FF6B00;transform:rotate(' + rot + 'deg);transition:transform 0.6s ease-out;">' + icon + '</div>'
           );
         });
       }
@@ -472,9 +480,12 @@ function buildNativeMapLibreHtml(initial: {
           var k = 'order_' + o.id;
           activeOrderKeys[k] = true;
           var icon = o.serviceType === 'ERRAND' ? '🛒' : o.serviceType === 'TRANSPORT' ? '🛵' : '📦';
-          var priceText = o.price ? '$' + Number(o.price).toLocaleString('es-CO') + ' COP' : 'Disponible';
+          var priceText = o.price ? '$' + Number(o.price).toLocaleString('es-CO') : 'Ver';
+          var isSelected = data.selectedOrderId && data.selectedOrderId === o.id;
+          var bgColor = isSelected ? '#FF6B00' : '#2563EB';
+          var scale = isSelected ? 'scale(1.12)' : 'scale(1)';
           setMarker(k, [o.longitude, o.latitude],
-            '<div style="background:#2563eb;color:white;padding:3px 7px;border-radius:12px;font-weight:800;font-size:11px;display:flex;align-items:center;gap:3px;box-shadow:0 3px 8px rgba(37,99,235,0.4);border:1.5px solid #ffffff;white-space:nowrap;"><span>' + icon + '</span><span>' + priceText + '</span></div>'
+            '<div onclick="event.stopPropagation(); window.selectOrderMarker(\\'' + o.id + '\\');" style="background:' + bgColor + ';color:white;padding:4px 8px;border-radius:14px;font-weight:800;font-size:11px;display:flex;align-items:center;gap:3px;box-shadow:0 4px 12px rgba(0,0,0,0.35);border:2px solid #ffffff;white-space:nowrap;cursor:pointer;transform:' + scale + ';transition:all 0.2s;"><span>' + icon + '</span><span>' + priceText + '</span></div>'
           );
         });
       }
@@ -487,6 +498,15 @@ function buildNativeMapLibreHtml(initial: {
 
       updateRouteLayer(data);
       applyCamera(data, false);
+    };
+
+    window.selectOrderMarker = function(orderId) {
+      if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+        window.ReactNativeWebView.postMessage(JSON.stringify({
+          type: 'ORDER_MARKER_CLICK',
+          orderId: orderId
+        }));
+      }
     };
 
     window.recenterMap = function(lat, lng) {
@@ -614,6 +634,8 @@ export const UniversalMap: React.FC<UniversalMapProps> = ({
   isSearching = false,
   darkMode = false,
   navigationMode = false,
+  selectedOrderId = null,
+  onOrderMarkerPress,
   onMapClick,
   onRouteCalculated,
   className = '',
@@ -652,6 +674,7 @@ export const UniversalMap: React.FC<UniversalMapProps> = ({
       userLocation,
       nearbyCouriers,
       orderMarkers,
+      selectedOrderId,
       isSearching,
     });
   }, []);
@@ -669,6 +692,7 @@ export const UniversalMap: React.FC<UniversalMapProps> = ({
       userLocation,
       nearbyCouriers,
       orderMarkers,
+      selectedOrderId,
       isSearching,
       darkMode,
       navigationMode: is3DActive,
@@ -698,6 +722,7 @@ export const UniversalMap: React.FC<UniversalMapProps> = ({
     userLocation?.longitude,
     JSON.stringify(nearbyCouriers),
     JSON.stringify(orderMarkers),
+    selectedOrderId,
     isSearching,
     streetRoute,
     routeCoordinates,
@@ -713,6 +738,8 @@ export const UniversalMap: React.FC<UniversalMapProps> = ({
         setNativeMapReady(true);
       } else if (data.type === 'MAP_CLICK') {
         onMapClick?.({ latitude: data.latitude, longitude: data.longitude });
+      } else if (data.type === 'ORDER_MARKER_CLICK' && data.orderId) {
+        onOrderMarkerPress?.(data.orderId);
       }
     } catch {
       // Ignorar mensajes no válidos
@@ -1059,12 +1086,22 @@ export const UniversalMap: React.FC<UniversalMapProps> = ({
 
       orderMarkers.forEach((order) => {
         const icon = order.serviceType === 'ERRAND' ? '🛒' : order.serviceType === 'TRANSPORT' ? '🛵' : '📦';
-        const priceText = order.price ? `$${order.price.toLocaleString('es-CO')} COP` : 'Disponible';
+        const priceText = order.price ? `$${order.price.toLocaleString('es-CO')}` : 'Ver';
+        const isSelected = selectedOrderId === order.id;
+        const bgColor = isSelected ? '#FF6B00' : '#2563EB';
+        const key = `order_${order.id}`;
         updateOrCreateMarker(
-          `order_${order.id}`,
+          key,
           [order.longitude, order.latitude],
-          `<div style="background: #2563EB; color: white; padding: 4px 8px; border-radius: 12px; font-weight: 800; font-size: 11px; box-shadow: 0 4px 10px rgba(37,99,235,0.4); display: flex; align-items: center; gap: 4px; white-space: nowrap; border: 1.5px solid #FFFFFF;"><span>${icon}</span><span>${priceText}</span></div>`
+          `<div style="background: ${bgColor}; color: white; padding: 4px 8px; border-radius: 14px; font-weight: 800; font-size: 11px; box-shadow: 0 4px 12px rgba(0,0,0,0.35); display: flex; align-items: center; gap: 4px; white-space: nowrap; border: 2px solid #FFFFFF; transform: ${isSelected ? 'scale(1.12)' : 'scale(1)'};"><span>${icon}</span><span>${priceText}</span></div>`
         );
+        const markerEl = markersRef.current[key]?.getElement?.();
+        if (markerEl) {
+          markerEl.onclick = (e: any) => {
+            e?.stopPropagation?.();
+            onOrderMarkerPress?.(order.id);
+          };
+        }
       });
 
       const activeCoordinates =
@@ -1142,6 +1179,7 @@ export const UniversalMap: React.FC<UniversalMapProps> = ({
     userLocation?.longitude,
     nearbyCouriers,
     orderMarkers,
+    selectedOrderId,
     isSearching,
     is3DActive,
     streetRoute,

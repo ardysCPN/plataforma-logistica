@@ -3,6 +3,20 @@ import { CreateBidInput, AcceptBidInput, ClientCounterBidInput, OrderBid } from 
 import { socketEvents } from '../../sockets/socket.manager';
 import { pushNotificationService } from '../../services/pushNotification.service';
 
+const MAX_NEGATIVE_WALLET_BALANCE = -4000;
+const PLATFORM_COMMISSION_RATE = 0.1;
+
+function validateCourierWalletBalance(currentBalance: number, offerAmount: number): void {
+  const estimatedCommission = Math.round(Number(offerAmount || 0) * PLATFORM_COMMISSION_RATE);
+  const projectedBalance = currentBalance - estimatedCommission;
+  if (currentBalance < MAX_NEGATIVE_WALLET_BALANCE || projectedBalance < MAX_NEGATIVE_WALLET_BALANCE) {
+    throw new Error(
+      `Saldo insuficiente en tu billetera ($${currentBalance.toLocaleString('es-CO')} COP). ` +
+        `Puedes tener un saldo negativo máximo de -$4.000 COP y la comisión estimada de esta oferta ($${estimatedCommission.toLocaleString('es-CO')} COP) supera ese límite. Recarga tu billetera para continuar.`
+    );
+  }
+}
+
 export const biddingService = {
   async submitBid(courierId: string, input: CreateBidInput) {
     // 1. Validar que el conductor exista y no esté suspendido/bloqueado
@@ -26,10 +40,8 @@ export const biddingService = {
       throw new Error('Tu cuenta no está activa para ofertar');
     }
 
-    // Permitir ofertar con margen de comisión hasta saldo negativo moderado (-$10,000 COP)
-    if (Number(courier.walletBalance) < -10000) {
-      throw new Error('Límite de comisiones superado en tu billetera. Recarga saldo para seguir ofertando.');
-    }
+    // Validar saldo mínimo del conductor (permite saldo negativo máximo de -$4.000 COP incluyendo comisión estimada)
+    validateCourierWalletBalance(Number(courier.walletBalance || 0), Number(input.bidAmount || 0));
 
     if (Number(courier.activeOrdersCount) >= 3) {
       throw new Error('Has alcanzado el límite máximo de 3 pedidos activos simultáneos.');
@@ -272,6 +284,13 @@ export const biddingService = {
         throw new Error('Debes esperar la respuesta o contraoferta del cliente para aceptar directamente');
       }
 
+      // Validar saldo del conductor antes de adjudicar (máximo -$4.000 COP)
+      const walletRes = await client.query<{ walletBalance: string }>(
+        `SELECT wallet_balance as "walletBalance" FROM users WHERE id = $1`,
+        [courierId]
+      );
+      validateCourierWalletBalance(Number(walletRes.rows[0]?.walletBalance || 0), Number(bid.bidAmount || 0));
+
       await client.query(`UPDATE order_bids SET status = 'ACCEPTED', updated_at = NOW() WHERE id = $1`, [bid.id]);
       await client.query(
         `UPDATE order_bids SET status = 'REJECTED', updated_at = NOW() WHERE order_id = $1 AND id != $2`,
@@ -377,7 +396,8 @@ export const biddingService = {
 
       // 2. Obtener y validar la oferta
       const bidRes = await client.query(
-        `SELECT id, courier_id as "courierId", bid_amount as "bidAmount"
+        `SELECT id, courier_id as "courierId", bid_amount as "bidAmount",
+                status, COALESCE(last_offered_by, 'COURIER') as "lastOfferedBy"
          FROM order_bids
          WHERE id = $1 AND order_id = $2 FOR UPDATE`,
         [input.bidId, input.orderId]
@@ -388,6 +408,12 @@ export const biddingService = {
       }
 
       const bid = bidRes.rows[0];
+      if (bid.status !== 'PENDING') {
+        throw new Error('Esta oferta ya no está disponible');
+      }
+      if (bid.lastOfferedBy === 'CLIENT') {
+        throw new Error('Debes esperar a que el conductor acepte tu contraoferta o envíe una nueva propuesta.');
+      }
 
       // 3. Marcar la oferta seleccionada como ACCEPTED y las demás como REJECTED
       await client.query(
@@ -526,6 +552,9 @@ export const biddingService = {
       if (order.status !== 'SEARCHING') {
         throw new Error('¡Lo sentimos! Otro conductor acaba de tomar este mandado.');
       }
+
+      // Validar saldo mínimo del conductor (permite hasta -$4.000 COP incluyendo comisión)
+      validateCourierWalletBalance(Number(courier.walletBalance || 0), Number(order.offeredPrice || 0));
 
       // 3. Adjudicar de inmediato al primer aceptante
       await client.query(

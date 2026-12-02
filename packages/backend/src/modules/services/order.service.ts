@@ -448,10 +448,15 @@ export const orderService = {
               COALESCE(ob.last_offered_by, 'COURIER') as "myBidLastOfferedBy",
               ob.updated_at as "myBidUpdatedAt"
        FROM service_orders so
-       LEFT JOIN order_bids ob
-         ON ob.order_id = so.id
-         AND ob.courier_id = $1::uuid
-         AND ob.status = 'PENDING'
+       LEFT JOIN LATERAL (
+         SELECT id, bid_amount, last_offered_by, updated_at
+         FROM order_bids
+         WHERE order_id = so.id
+           AND courier_id = $1::uuid
+           AND status = 'PENDING'
+         ORDER BY COALESCE(updated_at, created_at) DESC
+         LIMIT 1
+       ) ob ON TRUE
        WHERE so.status = 'SEARCHING'
        ORDER BY so.created_at DESC
        LIMIT 30`,
@@ -862,14 +867,28 @@ export const orderService = {
     courierUserId: string,
     coords: { latitude: number; longitude: number; bearing?: number; speed?: number; activeOrderIds?: string[] }
   ) {
-    await db.query(
-      `UPDATE courier_profiles
+    const courierProfRes = await db.query<{ isOnline: boolean; vehicleType: string; fullName: string }>(
+      `UPDATE courier_profiles cp
        SET current_location = ST_SetSRID(ST_MakePoint($1, $2), 4326),
            current_bearing = $3,
            last_ping_at = NOW()
-       WHERE user_id = $4`,
+       FROM users u
+       WHERE cp.user_id = $4 AND u.id = cp.user_id
+       RETURNING cp.is_online as "isOnline", cp.vehicle_type as "vehicleType", u.full_name as "fullName"`,
       [coords.longitude, coords.latitude, coords.bearing || 0, courierUserId]
     );
+
+    const prof = courierProfRes.rows[0];
+    if (prof?.isOnline) {
+      socketEvents.emitCourierNearbyMoved({
+        id: courierUserId,
+        fullName: prof.fullName,
+        vehicleType: (prof.vehicleType as any) || 'MOTO',
+        latitude: coords.latitude,
+        longitude: coords.longitude,
+        bearing: coords.bearing || 0,
+      });
+    }
 
     const ordersRes = await db.query(
       `SELECT id, client_id as "clientId"

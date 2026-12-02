@@ -61,6 +61,14 @@ export const chatService = {
       throw new Error('No estás autorizado para ver este chat');
     }
 
+    // Marcar automáticamente como leídos los mensajes recibidos de la contraparte al abrir la conversación
+    await db.query(
+      `UPDATE chat_messages
+       SET read_at = NOW()
+       WHERE order_id = $1 AND sender_id != $2 AND read_at IS NULL`,
+      [orderId, userId]
+    );
+
     const res = await db.query<ChatMessage>(
       `SELECT id, order_id as "orderId", sender_id as "senderId",
               message_type as "messageType", content, image_url as "imageUrl",
@@ -72,6 +80,28 @@ export const chatService = {
     );
 
     return res.rows;
+  },
+
+  async markOrderMessagesAsRead(orderId: string, userId: string): Promise<{ updated: number }> {
+    const orderRes = await db.query(
+      `SELECT client_id as "clientId", courier_id as "courierId" FROM service_orders WHERE id = $1`,
+      [orderId]
+    );
+    if (orderRes.rows.length === 0) {
+      throw new Error('Orden no encontrada');
+    }
+    const order = orderRes.rows[0];
+    if (order.clientId !== userId && order.courierId !== userId) {
+      throw new Error('No autorizado');
+    }
+
+    const updateRes = await db.query(
+      `UPDATE chat_messages
+       SET read_at = NOW()
+       WHERE order_id = $1 AND sender_id != $2 AND read_at IS NULL`,
+      [orderId, userId]
+    );
+    return { updated: updateRes.rowCount || 0 };
   },
 
   async getUserChatConversations(userId: string): Promise<any[]> {

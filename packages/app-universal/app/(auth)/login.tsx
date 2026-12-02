@@ -5,6 +5,7 @@ import { Input } from '../../components/common/Input';
 import { Button } from '../../components/common/Button';
 import { PwaInstallCard } from '../../components/common/PwaInstallCard';
 import { useAuthStore } from '../../stores/authStore';
+import { CURRENT_APP_VERSION } from '../../services/versionService';
 
 export default function LoginScreen() {
   const router = useRouter();
@@ -95,10 +96,10 @@ export default function LoginScreen() {
           <PwaInstallCard variant="card" />
         </View>
 
-        {/* Indicador visual de Versión para depuración y verificación */}
+        {/* Indicador visual de Versión sincronizado automáticamente */}
         <View className="mt-3 items-center">
           <Text className="text-[10px] text-slate-400 font-extrabold uppercase tracking-wider">
-            DOMY Mobile v1.0.4 (Versión Oficial Nativa & Web)
+            DOMY v{CURRENT_APP_VERSION} (Versión Oficial Nativa & Web)
           </Text>
         </View>
       </View>

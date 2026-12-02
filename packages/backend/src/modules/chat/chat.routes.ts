@@ -9,3 +9,4 @@ export const chatRouter = Router();
 chatRouter.post('/', authenticateJWT, validate(sendChatMessageSchema), chatController.sendMessage);
 chatRouter.get('/my-chats', authenticateJWT, chatController.getUserChats);
 chatRouter.get('/history/:orderId', authenticateJWT, chatController.getChatHistory);
+chatRouter.post('/read/:orderId', authenticateJWT, chatController.markAsRead);

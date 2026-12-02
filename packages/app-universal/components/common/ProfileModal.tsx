@@ -19,9 +19,15 @@ interface ProfileModalProps {
   visible: boolean;
   onClose: () => void;
   onOpenRatings?: () => void;
+  onOpenWallet?: () => void;
 }
 
-export const ProfileModal: React.FC<ProfileModalProps> = ({ visible, onClose, onOpenRatings }) => {
+export const ProfileModal: React.FC<ProfileModalProps> = ({
+  visible,
+  onClose,
+  onOpenRatings,
+  onOpenWallet,
+}) => {
   const { user, courierProfile, updateAvatar, updateProfile } = useAuthStore();
   const [fullName, setFullName] = useState(user?.fullName || '');
   const [email, setEmail] = useState(user?.email || '');
@@ -200,11 +206,19 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ visible, onClose, on
             </View>
 
             {/* Badges de rol y estado */}
-            <View className="flex-row items-center justify-center gap-2 mb-2">
-              <View className="bg-orange-100 px-3 py-1 rounded-full border border-orange-200">
+            <View className="flex-row items-center justify-center flex-wrap gap-2 mb-2">
+              <View className="bg-orange-100 px-3 py-1 rounded-full border border-orange-200 flex-row items-center gap-1.5">
                 <Text className="text-[11px] font-bold text-orange-800">
-                  {isCourier ? '🛵 Conductor Domy' : '👤 Cliente'}
+                  {isCourier ? '🛵 Conductor DOMY' : '👤 Cliente DOMY'}
                 </Text>
+                {isCourier && (
+                  <View
+                    className="w-4 h-4 rounded-full bg-primary items-center justify-center"
+                    style={{ backgroundColor: '#FF6B00' }}
+                  >
+                    <Text className="text-white text-[9px] font-black">✓</Text>
+                  </View>
+                )}
               </View>
               {isCourier && (
                 <TouchableOpacity
@@ -222,6 +236,43 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ visible, onClose, on
                 </TouchableOpacity>
               )}
             </View>
+
+            {/* Tarjeta de Saldo en Billetera dentro del Perfil del Conductor */}
+            {isCourier && (
+              <View
+                className={`rounded-2xl p-4 mb-2 border flex-row items-center justify-between ${
+                  Number(user?.walletBalance || 0) < 0
+                    ? 'bg-rose-50 border-rose-200'
+                    : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <View className="flex-1 mr-2">
+                  <Text className="text-[11px] font-bold text-slate-500">Saldo en Billetera</Text>
+                  <Text
+                    className={`text-lg font-black ${
+                      Number(user?.walletBalance || 0) < 0 ? 'text-rose-600' : 'text-primary'
+                    }`}
+                  >
+                    ${Number(user?.walletBalance || 0).toLocaleString('es-CO')} COP
+                  </Text>
+                  <Text className="text-[10px] text-slate-500 mt-0.5">
+                    Límite de crédito negativo permitido: -$4.000 COP
+                  </Text>
+                </View>
+                {onOpenWallet && (
+                  <TouchableOpacity
+                    onPress={() => {
+                      onClose();
+                      onOpenWallet();
+                    }}
+                    className="bg-primary px-3.5 py-2 rounded-xl active:opacity-85"
+                    style={{ backgroundColor: '#FF6B00' }}
+                  >
+                    <Text className="text-white font-bold text-xs">+ Recargar</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+            )}
 
             {/* Formulario */}
             <View className="space-y-3">

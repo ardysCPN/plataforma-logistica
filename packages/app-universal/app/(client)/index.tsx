@@ -25,7 +25,7 @@ import { locationTracker } from '../../services/locationTracker';
 import { soundNotification } from '../../services/soundNotification';
 import { notificationService } from '../../services/notificationService';
 import { routeDeviationService } from '../../services/routeDeviationService';
-import { geocodingService, DEFAULT_CITY_CENTER } from '../../services/geocodingService';
+import { geocodingService, DEFAULT_CITY_CENTER, haversineKm } from '../../services/geocodingService';
 import { versionService, VersionCheckResult } from '../../services/versionService';
 import {
   ServiceType,
@@ -35,6 +35,7 @@ import {
   SocketBidReceivedPayload,
   SocketOrderAssignedPayload,
   SocketOrderStatusChangePayload,
+  SocketCourierNearbyMovedPayload,
 } from '@plataforma/shared';
 
 interface StopItem {
@@ -114,9 +115,26 @@ export default function ClientHomeScreen() {
 
   const lastChatMsgIdRef = useRef<string | null>(null);
   const chatVisibleRef = useRef<boolean>(false);
+  const userLocationRef = useRef<GeoPoint | null>(userLocation);
   const activeOrderRef = useRef<ServiceOrder | null>(activeOrder);
   const activeRouteCoordsRef = useRef<[number, number][]>([]);
   const consecutiveDeviationsRef = useRef<number>(0);
+
+  useEffect(() => {
+    userLocationRef.current = userLocation;
+  }, [userLocation]);
+
+  const refreshUnreadChatsCount = () => {
+    api
+      .get<Array<{ unreadCount?: number }>>('/api/chat/my-chats')
+      .then((res) => {
+        if (Array.isArray(res.data)) {
+          const total = res.data.reduce((sum, c) => sum + Number(c.unreadCount || 0), 0);
+          setUnreadChatsCount(total);
+        }
+      })
+      .catch(() => {});
+  };
 
   useEffect(() => {
     chatVisibleRef.current = chatVisible;
@@ -302,9 +320,11 @@ export default function ClientHomeScreen() {
     };
 
     syncClientActiveOrder();
+    refreshUnreadChatsCount();
 
     const unsubReconnect = onSocketConnect(() => {
       syncClientActiveOrder();
+      refreshUnreadChatsCount();
     });
 
     const appStateSub =
@@ -380,69 +400,76 @@ export default function ClientHomeScreen() {
     }
   };
 
-  // 2. Consulta y Simulación de Conductores Cercanos
+  // 2. Consulta en Vivo de Conductores Disponibles Reales (Estilo Uber / InDrive)
   const fetchNearbyCouriers = async (lat: number, lng: number) => {
     try {
       const res = await api.get<any[]>('/api/orders/nearby-couriers', {
-        params: { lat, lng, radius: 10000 },
+        params: { lat, lng, radius: 15000 },
       });
 
-      let couriers: NearbyCourierMarker[] = res.data.map((c) => ({
-        id: c.id,
-        latitude: c.latitude,
-        longitude: c.longitude,
-        vehicleType: c.vehicleType || 'MOTO',
-        bearing: c.bearing || 0,
-        name: c.fullName,
-      }));
-
-      if (process.env.EXPO_PUBLIC_SIMULATE_COURIERS === 'true' && couriers.length < 3) {
-        const simulatedOffsets = [
-          { dLat: 0.0035, dLng: 0.0028, type: 'MOTO', angle: 45 },
-          { dLat: -0.0028, dLng: 0.0042, type: 'CAR', angle: 120 },
-          { dLat: 0.0041, dLng: -0.0031, type: 'MOTO', angle: 210 },
-          { dLat: -0.0032, dLng: -0.0025, type: 'MOTO', angle: 315 },
-        ];
-
-        const simulated = simulatedOffsets.map((s, idx) => ({
-          id: `sim_${idx + 1}`,
-          latitude: lat + s.dLat,
-          longitude: lng + s.dLng,
-          vehicleType: s.type,
-          bearing: s.angle,
-          name: `Conductor Cercano #${idx + 1}`,
-        }));
-
-        couriers = [...couriers, ...simulated];
-      }
+      const couriers: NearbyCourierMarker[] = Array.isArray(res.data)
+        ? res.data.map((c) => ({
+            id: c.id,
+            latitude: c.latitude,
+            longitude: c.longitude,
+            vehicleType: c.vehicleType || 'MOTO',
+            bearing: c.bearing || 0,
+            name: c.fullName,
+          }))
+        : [];
 
       setNearbyCouriers(couriers);
     } catch {
-      // Fallback
+      // Fallback silencioso
     }
   };
 
-  // Movimiento sutil de vehículos
+  // Escuchar movimiento en tiempo real de conductores disponibles + respaldo cada 30s
   useEffect(() => {
-    const interval = setInterval(() => {
-      setNearbyCouriers((prev) =>
-        prev.map((c) => {
-          if (c.id.startsWith('sim_')) {
-            const deltaLat = (Math.random() - 0.5) * 0.0004;
-            const deltaLng = (Math.random() - 0.5) * 0.0004;
-            return {
-              ...c,
-              latitude: c.latitude + deltaLat,
-              longitude: c.longitude + deltaLng,
-              bearing: Math.floor(Math.random() * 360),
-            };
-          }
-          return c;
-        })
-      );
-    }, 4000);
+    const socket = getSocket();
 
-    return () => clearInterval(interval);
+    const handleCourierMoved = (payload: SocketCourierNearbyMovedPayload) => {
+      const myLoc = userLocationRef.current || DEFAULT_CITY_CENTER;
+      const dist = haversineKm(myLoc, { latitude: payload.latitude, longitude: payload.longitude });
+      if (dist > 15) return;
+
+      setNearbyCouriers((prev) => {
+        const idx = prev.findIndex((c) => c.id === payload.id);
+        const updatedMarker: NearbyCourierMarker = {
+          id: payload.id,
+          latitude: payload.latitude,
+          longitude: payload.longitude,
+          vehicleType: payload.vehicleType || 'MOTO',
+          bearing: payload.bearing || 0,
+          name: payload.fullName,
+        };
+        if (idx !== -1) {
+          const next = [...prev];
+          next[idx] = updatedMarker;
+          return next;
+        }
+        return [...prev, updatedMarker];
+      });
+    };
+
+    const handleCourierOffline = (payload: { courierId: string }) => {
+      if (!payload?.courierId) return;
+      setNearbyCouriers((prev) => prev.filter((c) => c.id !== payload.courierId));
+    };
+
+    socket.on(SOCKET_EVENTS.COURIER_NEARBY_MOVED, handleCourierMoved);
+    socket.on(SOCKET_EVENTS.COURIER_NEARBY_OFFLINE, handleCourierOffline);
+
+    const refreshInterval = setInterval(() => {
+      const loc = userLocationRef.current || DEFAULT_CITY_CENTER;
+      fetchNearbyCouriers(loc.latitude, loc.longitude);
+    }, 30000);
+
+    return () => {
+      socket.off(SOCKET_EVENTS.COURIER_NEARBY_MOVED, handleCourierMoved);
+      socket.off(SOCKET_EVENTS.COURIER_NEARBY_OFFLINE, handleCourierOffline);
+      clearInterval(refreshInterval);
+    };
   }, []);
 
   // 3. Sockets y Eventos en Vivo
@@ -890,15 +917,17 @@ export default function ClientHomeScreen() {
           >
             <Text className="text-white text-lg font-bold">☰</Text>
             {unreadChatsCount > 0 && (
-              <View className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-primary border-2 border-secondary" />
+              <View className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-primary border border-secondary items-center justify-center">
+                <Text className="text-[9px] text-white font-black">{unreadChatsCount}</Text>
+              </View>
             )}
           </TouchableOpacity>
 
-          <View>
-            <Text className="text-white font-black text-base tracking-tight">
+          <View className="flex-shrink">
+            <Text className="text-white font-black text-base tracking-tight" numberOfLines={1}>
               ⚡ DOMY
             </Text>
-            <Text className="text-[11px] text-slate-300">
+            <Text className="text-[11px] text-slate-300" numberOfLines={1}>
               Hola, {user?.fullName?.split(' ')[0] || 'Cliente'} 👋
             </Text>
           </View>
@@ -1074,7 +1103,8 @@ export default function ClientHomeScreen() {
                                 vehicleColor: (bid as any).vehicleColor,
                               });
                               setSelectedBidPrice(Number(bid.bidAmount));
-                              setSelectedBidId(bid.bidId);
+                              // Solo permitir aceptar desde el modal de detalle si la última oferta la hizo el conductor
+                              setSelectedBidId(isWaitingCourier ? null : bid.bidId);
                               setCourierDetailVisible(true);
                             }}
                             className="flex-row items-center gap-2.5 flex-1 mr-2"
@@ -1114,30 +1144,55 @@ export default function ClientHomeScreen() {
                             <Text className="text-base font-black text-slate-900">
                               ${Number(bid.bidAmount || 0).toLocaleString('es-CO')}
                             </Text>
-                            <View className="flex-row gap-1.5">
-                              <TouchableOpacity
-                                onPress={() => {
-                                  if (isCountering) {
-                                    setCounteringBidId(null);
-                                  } else {
-                                    setCounteringBidId(bid.bidId);
-                                    const suggested = Math.max(1000, Number(bid.bidAmount || 0) - 500);
-                                    setClientCounterValue(String(suggested));
-                                  }
-                                }}
-                                className="bg-white border border-slate-300 px-2.5 py-1.5 rounded-xl active:bg-slate-100"
-                              >
-                                <Text className="text-[11px] font-extrabold text-slate-700">
-                                  {isCountering ? '✕' : '💬 Negociar'}
-                                </Text>
-                              </TouchableOpacity>
-                              <Button
-                                title="Aceptar"
-                                variant="primary"
-                                onPress={() => handleAcceptBid(bid.bidId)}
-                                className="py-1 px-3"
-                              />
-                            </View>
+                            {isWaitingCourier ? (
+                              <View className="items-end gap-1">
+                                <View className="bg-amber-100 border border-amber-300 px-2.5 py-1 rounded-full">
+                                  <Text className="text-[10px] font-extrabold text-amber-900">
+                                    ⏳ Esperando al conductor
+                                  </Text>
+                                </View>
+                                <TouchableOpacity
+                                  onPress={() => {
+                                    if (isCountering) {
+                                      setCounteringBidId(null);
+                                    } else {
+                                      setCounteringBidId(bid.bidId);
+                                      setClientCounterValue(String(Number(bid.bidAmount || 0)));
+                                    }
+                                  }}
+                                  className="bg-white border border-slate-300 px-2.5 py-1 rounded-xl active:bg-slate-100"
+                                >
+                                  <Text className="text-[11px] font-extrabold text-slate-700">
+                                    {isCountering ? '✕ Cerrar' : '✏️ Cambiar'}
+                                  </Text>
+                                </TouchableOpacity>
+                              </View>
+                            ) : (
+                              <View className="flex-row gap-1.5">
+                                <TouchableOpacity
+                                  onPress={() => {
+                                    if (isCountering) {
+                                      setCounteringBidId(null);
+                                    } else {
+                                      setCounteringBidId(bid.bidId);
+                                      const suggested = Math.max(1000, Number(bid.bidAmount || 0) - 500);
+                                      setClientCounterValue(String(suggested));
+                                    }
+                                  }}
+                                  className="bg-white border border-slate-300 px-2.5 py-1.5 rounded-xl active:bg-slate-100"
+                                >
+                                  <Text className="text-[11px] font-extrabold text-slate-700">
+                                    {isCountering ? '✕' : '💬 Negociar'}
+                                  </Text>
+                                </TouchableOpacity>
+                                <Button
+                                  title="Aceptar"
+                                  variant="primary"
+                                  onPress={() => handleAcceptBid(bid.bidId)}
+                                  className="py-1 px-3"
+                                />
+                              </View>
+                            )}
                           </View>
                         </View>
 
@@ -1606,9 +1661,11 @@ export default function ClientHomeScreen() {
           orderId={selectedChatOrderId || activeOrder?.id || ''}
           currentUserId={user?.id || ''}
           counterpartName={selectedChatCounterpart || 'Conductor Asignado'}
+          onMessagesRead={refreshUnreadChatsCount}
           onClose={() => {
             setChatVisible(false);
             setSelectedChatOrderId(null);
+            refreshUnreadChatsCount();
           }}
         />
       )}

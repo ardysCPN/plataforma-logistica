@@ -12,6 +12,7 @@ interface ChatModalProps {
   currentUserId: string;
   counterpartName: string;
   onClose: () => void;
+  onMessagesRead?: () => void;
 }
 
 const QUICK_NOTES = [
@@ -27,6 +28,7 @@ export const ChatModal: React.FC<ChatModalProps> = ({
   currentUserId,
   counterpartName,
   onClose,
+  onMessagesRead,
 }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [text, setText] = useState('');
@@ -64,6 +66,7 @@ export const ChatModal: React.FC<ChatModalProps> = ({
             );
             return [...res.data, ...pendingOptimistic];
           });
+          onMessagesRead?.();
           setTimeout(() => scrollViewRef.current?.scrollToEnd({ animated: false }), 150);
         })
         .catch((err) => console.warn('Error cargando historial de chat:', err));
@@ -102,6 +105,9 @@ export const ChatModal: React.FC<ChatModalProps> = ({
         if (msg.senderId !== currentUserId) {
           soundNotification.playMessageTone();
           setCounterpartTyping(false);
+          // Marcar como leído automáticamente porque el usuario está viendo el chat
+          api.post(`/api/chat/read/${orderId}`).catch(() => {});
+          onMessagesRead?.();
         }
         setMessages((prev) => {
           if (prev.some((m) => m.id === msg.id)) return prev;

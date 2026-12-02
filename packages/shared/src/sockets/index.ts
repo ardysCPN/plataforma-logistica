@@ -22,9 +22,11 @@ export const SOCKET_EVENTS = {
   BID_ACCEPT: 'bid:accept',
   BID_REJECTED: 'bid:rejected',
 
-  // Disponibilidad de Conductores
+  // Disponibilidad y Presencia en Mapa de Conductores
   COURIER_AVAILABILITY: 'courier:availability',
   COURIER_AVAILABILITY_UPDATED: 'courier:availability_updated',
+  COURIER_NEARBY_MOVED: 'courier:nearby_moved',
+  COURIER_NEARBY_OFFLINE: 'courier:nearby_offline',
 
   // Ubicación GPS en Vivo
   LOCATION_UPDATE: 'location:update',
@@ -175,5 +177,14 @@ export interface SocketOrderTakenPayload {
   orderId: string;
   courierId?: string;
   message?: string;
+}
+
+export interface SocketCourierNearbyMovedPayload {
+  id: string;
+  fullName?: string;
+  vehicleType: VehicleType;
+  latitude: number;
+  longitude: number;
+  bearing: number;
 }
 

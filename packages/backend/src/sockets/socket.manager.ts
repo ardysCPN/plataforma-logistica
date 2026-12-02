@@ -15,6 +15,7 @@ import {
   SocketBidCounterClientPayload,
   SocketOrderAssignedPayload,
   SocketOrderStatusChangePayload,
+  SocketCourierNearbyMovedPayload,
 } from '@plataforma/shared';
 
 export interface AuthenticatedSocket extends Socket {
@@ -22,6 +23,7 @@ export interface AuthenticatedSocket extends Socket {
 }
 
 let ioInstance: SocketIOServer | null = null;
+const lastNearbyBroadcastAt = new Map<string, number>();
 
 export const initSocketManager = (io: SocketIOServer) => {
   ioInstance = io;
@@ -98,14 +100,28 @@ export const initSocketManager = (io: SocketIOServer) => {
       if (!user || user.role !== 'COURIER') return;
 
       try {
-        await db.query(
-          `UPDATE courier_profiles
+        const profRes = await db.query<{ isOnline: boolean; vehicleType: string; fullName: string }>(
+          `UPDATE courier_profiles cp
            SET current_location = ST_SetSRID(ST_MakePoint($1, $2), 4326),
                current_bearing = $3,
                last_ping_at = NOW()
-           WHERE user_id = $4`,
+           FROM users u
+           WHERE cp.user_id = $4 AND u.id = cp.user_id
+           RETURNING cp.is_online as "isOnline", cp.vehicle_type as "vehicleType", u.full_name as "fullName"`,
           [payload.longitude, payload.latitude, payload.bearing || 0, user.id]
         );
+
+        const prof = profRes.rows[0];
+        if (prof?.isOnline) {
+          socketEvents.emitCourierNearbyMoved({
+            id: user.id,
+            fullName: prof.fullName,
+            vehicleType: (prof.vehicleType as any) || 'MOTO',
+            latitude: payload.latitude,
+            longitude: payload.longitude,
+            bearing: payload.bearing || 0,
+          });
+        }
 
         // Consultar órdenes activas asignadas a este conductor en la BD para garantizar emisión continua
         const ordersRes = await db.query(
@@ -214,9 +230,26 @@ export const socketEvents = {
         }
       }
       ioInstance.to(`user:${courierId}`).emit(SOCKET_EVENTS.COURIER_AVAILABILITY_UPDATED, { isOnline });
+      if (!isOnline) {
+        ioInstance.to('role:CLIENT').emit(SOCKET_EVENTS.COURIER_NEARBY_OFFLINE, { courierId });
+      }
     } catch {
       // Ignorar errores de sincronización
     }
+  },
+
+  emitCourierNearbyMoved(payload: SocketCourierNearbyMovedPayload) {
+    if (!ioInstance) return;
+    const now = Date.now();
+    const last = lastNearbyBroadcastAt.get(payload.id) || 0;
+    if (now - last < 2500) return;
+    lastNearbyBroadcastAt.set(payload.id, now);
+    ioInstance.to('role:CLIENT').emit(SOCKET_EVENTS.COURIER_NEARBY_MOVED, payload);
+  },
+
+  emitCourierNearbyOffline(courierId: string) {
+    if (!ioInstance) return;
+    ioInstance.to('role:CLIENT').emit(SOCKET_EVENTS.COURIER_NEARBY_OFFLINE, { courierId });
   },
   emitLocationFeed(
     orderId: string,

@@ -95,6 +95,48 @@ export default function CourierHomeScreen() {
   const [loadingAction, setLoadingAction] = useState(false);
   const [counterOfferOrderId, setCounterOfferOrderId] = useState<string | null>(null);
   const [customCounterOffer, setCustomCounterOffer] = useState<string>('');
+  const [isRadarCollapsed, setIsRadarCollapsed] = useState<boolean>(false);
+
+  const MAX_NEGATIVE_BALANCE = -4000;
+
+  const hasSufficientBalanceFor = (offerPrice: number): boolean => {
+    const currentBal = Number(user?.walletBalance ?? 0);
+    const estCommission = Math.round(Number(offerPrice || 0) * 0.1);
+    return currentBal >= MAX_NEGATIVE_BALANCE && currentBal - estCommission >= MAX_NEGATIVE_BALANCE;
+  };
+
+  const ensureBalanceOrAlert = (offerPrice: number): boolean => {
+    if (hasSufficientBalanceFor(offerPrice)) return true;
+    const currentBal = Number(user?.walletBalance ?? 0);
+    const estCommission = Math.round(Number(offerPrice || 0) * 0.1);
+    const msg =
+      `No tienes saldo suficiente en tu billetera ($${currentBal.toLocaleString('es-CO')} COP).\n\n` +
+      `Puedes tener hasta -$4.000 COP de saldo negativo y la comisión estimada de esta oferta ($${estCommission.toLocaleString('es-CO')} COP) supera ese límite.\n\nRecarga tu billetera para tomar esta oferta.`;
+
+    if (Platform.OS === 'web') {
+      if (window.confirm(`${msg}\n\n¿Ir a recargar tu billetera ahora?`)) {
+        router.push('/(courier)/wallet');
+      }
+    } else {
+      Alert.alert('Saldo insuficiente', msg, [
+        { text: 'Cancelar', style: 'cancel' },
+        { text: '💰 Recargar Billetera', onPress: () => router.push('/(courier)/wallet') },
+      ]);
+    }
+    return false;
+  };
+
+  const refreshUnreadChatsCount = () => {
+    api
+      .get<Array<{ unreadCount?: number }>>('/api/chat/my-chats')
+      .then((res) => {
+        if (Array.isArray(res.data)) {
+          const total = res.data.reduce((sum, c) => sum + Number(c.unreadCount || 0), 0);
+          setUnreadChatsCount(total);
+        }
+      })
+      .catch(() => {});
+  };
 
   useEffect(() => {
     chatModalVisibleRef.current = chatModalVisible;
@@ -239,11 +281,13 @@ export default function CourierHomeScreen() {
       try {
         const res = await api.get<SocketOrderNewAvailablePayload[]>('/api/orders/available');
         if (isMounted && Array.isArray(res.data)) {
-          setAvailableOrders(res.data);
-          markOrderIdsAsSeen(res.data.map((o) => o.orderId));
+          // Deduplicar por orderId como defensa adicional
+          const deduped = Array.from(new Map(res.data.map((o) => [o.orderId, o])).values());
+          setAvailableOrders(deduped);
+          markOrderIdsAsSeen(deduped.map((o) => o.orderId));
           // Hidratar ofertas previas enviadas por el conductor y contraofertas del cliente
           const restoredBids: Record<string, CourierSubmittedBidState> = {};
-          res.data.forEach((o) => {
+          deduped.forEach((o) => {
             if (o.myBid) {
               restoredBids[o.orderId] = {
                 bidId: o.myBid.bidId,
@@ -257,6 +301,8 @@ export default function CourierHomeScreen() {
       } catch (err) {
         console.warn('Error cargando órdenes disponibles:', err);
       }
+
+      refreshUnreadChatsCount();
 
       try {
         const activeRes = await api.get<ServiceOrder[]>('/api/orders/my-active');
@@ -517,7 +563,8 @@ export default function CourierHomeScreen() {
   }, [activeOrders]);
 
   // Tomar mandado atómicamente
-  const handleClaimErrand = async (orderId: string) => {
+  const handleClaimErrand = async (orderId: string, offeredPrice?: number) => {
+    if (typeof offeredPrice === 'number' && !ensureBalanceOrAlert(offeredPrice)) return;
     setLoadingAction(true);
     try {
       const res = await api.post(`/api/bids/claim-errand/${orderId}`);
@@ -538,6 +585,7 @@ export default function CourierHomeScreen() {
 
   // Enviar oferta, contraoferta o MODIFICAR una oferta ya enviada
   const handleSubmitBid = async (orderId: string, offeredPrice: number) => {
+    if (!ensureBalanceOrAlert(offeredPrice)) return;
     setLoadingAction(true);
     try {
       const res = await api.post('/api/bids', {
@@ -573,7 +621,8 @@ export default function CourierHomeScreen() {
   };
 
   // Aceptar directamente una contraoferta enviada por el cliente
-  const handleAcceptClientCounter = async (orderId: string, bidId: string) => {
+  const handleAcceptClientCounter = async (orderId: string, bidId: string, counterAmount?: number) => {
+    if (typeof counterAmount === 'number' && !ensureBalanceOrAlert(counterAmount)) return;
     setLoadingAction(true);
     try {
       await api.post('/api/bids/accept-counter', { orderId, bidId });
@@ -664,6 +713,11 @@ export default function CourierHomeScreen() {
       return true;
     })
     .sort((a, b) => {
+      // Si el conductor tocó un pin en el mapa, mostrar esa oferta primero
+      if (previewOrder?.orderId) {
+        if (a.orderId === previewOrder.orderId) return -1;
+        if (b.orderId === previewOrder.orderId) return 1;
+      }
       if (targetDestination) {
         const aMatch = checkDestMatch(a.destinationAddress, targetDestination) ? 1 : 0;
         const bMatch = checkDestMatch(b.destinationAddress, targetDestination) ? 1 : 0;
@@ -690,10 +744,10 @@ export default function CourierHomeScreen() {
         onDismiss={() => setActiveNotification(null)}
       />
 
-      {/* Barra Superior Móvil con Menú Hamburguesa */}
+      {/* Barra Superior Móvil Limpia (sin saldo ni cuadre — disponibles en Menú y Perfil) */}
       <View className="bg-secondary px-4 py-3 pt-12 shadow-md z-20">
-        <View className="flex-row items-center justify-between">
-          <View className="flex-row items-center gap-3">
+        <View className="flex-row items-center justify-between gap-2">
+          <View className="flex-row items-center gap-2.5 flex-1 min-w-0">
             {/* Botón Hamburguesa ☰ con alerta de no leídos */}
             <TouchableOpacity
               onPress={() => setDrawerVisible(true)}
@@ -701,15 +755,25 @@ export default function CourierHomeScreen() {
             >
               <Text className="text-white text-lg font-bold">☰</Text>
               {unreadChatsCount > 0 && (
-                <View className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-primary border-2 border-secondary" />
+                <View className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-primary border border-secondary items-center justify-center">
+                  <Text className="text-[9px] text-white font-black">{unreadChatsCount}</Text>
+                </View>
               )}
             </TouchableOpacity>
 
-            <View>
-              <Text className="text-white font-black text-base tracking-tight">
-                ⚡ DOMY CONDUCTOR
-              </Text>
-              <View className="flex-row items-center gap-2 mt-0.5">
+            <View className="flex-1 min-w-0">
+              <View className="flex-row items-center gap-1.5">
+                <Text className="text-white font-black text-base tracking-tight" numberOfLines={1}>
+                  ⚡ DOMY
+                </Text>
+                <View
+                  className="w-4 h-4 rounded-full bg-primary items-center justify-center"
+                  style={{ backgroundColor: '#FF6B00' }}
+                >
+                  <Text className="text-white text-[9px] font-black">✓</Text>
+                </View>
+              </View>
+              <View className="flex-row items-center gap-2 mt-0.5 flex-wrap">
                 <TouchableOpacity
                   onPress={handleToggleAvailability}
                   disabled={togglingAvailability}
@@ -749,38 +813,17 @@ export default function CourierHomeScreen() {
             </View>
           </View>
 
-          <View className="flex-row items-center gap-2">
-            <TouchableOpacity
-              onPress={() => setEarningsModalVisible(true)}
-              className="bg-emerald-500/20 border border-emerald-400/50 px-2.5 py-1.5 rounded-full flex-row items-center gap-1 active:bg-emerald-500/30"
-              accessibilityLabel="Ver cuadre de caja y ganancias"
-            >
-              <Text className="text-emerald-300 font-bold text-xs">
-                📊 Cuadre
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              onPress={() => router.push('/(courier)/wallet')}
-              className="bg-primary/20 border border-primary/50 px-3 py-1.5 rounded-full flex-row items-center gap-1"
-            >
-              <Text className="text-primary font-bold text-xs">
-                💰 ${user?.walletBalance || 0} COP
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              onPress={handleCaptureGps}
-              disabled={locatingGps}
-              className="bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 px-3 py-1.5 rounded-full flex-row items-center gap-1.5 shadow-sm"
-            >
-              {locatingGps ? (
-                <ActivityIndicator size="small" color="#FFFFFF" />
-              ) : (
-                <Text className="text-xs font-bold text-white">📍 GPS</Text>
-              )}
-            </TouchableOpacity>
-          </View>
+          <TouchableOpacity
+            onPress={handleCaptureGps}
+            disabled={locatingGps}
+            className="bg-emerald-600 active:bg-emerald-700 px-3 py-2 rounded-full flex-row items-center gap-1.5 shadow-sm"
+          >
+            {locatingGps ? (
+              <ActivityIndicator size="small" color="#FFFFFF" />
+            ) : (
+              <Text className="text-xs font-bold text-white">📍 GPS</Text>
+            )}
+          </TouchableOpacity>
         </View>
       </View>
 
@@ -864,8 +907,8 @@ export default function CourierHomeScreen() {
         </TouchableOpacity>
       )}
 
-      {/* Mapa del Domiciliario y Enrutamiento 3D por Calles */}
-      <View style={{ height: 280, width: '100%', position: 'relative' }}>
+      {/* Mapa del Domiciliario con Cortina Expandible y Pines Interactivos de Ofertas */}
+      <View className={`${isRadarCollapsed ? 'h-[62%]' : 'h-[36%]'} w-full relative`}>
         <UniversalMap
           center={courierLocation || DEFAULT_CITY_CENTER}
           zoom={14.5}
@@ -875,18 +918,64 @@ export default function CourierHomeScreen() {
           courierLocation={courierLocation}
           origin={mapOrigin}
           destination={mapDestination}
-          orderMarkers={processedOrders.map((o) => ({
-            id: o.orderId,
-            latitude: o.originPoint?.latitude || DEFAULT_CITY_CENTER.latitude,
-            longitude: o.originPoint?.longitude || DEFAULT_CITY_CENTER.longitude,
-            price: o.offeredPrice,
-            serviceType: o.serviceType,
-          }))}
+          selectedOrderId={previewOrder?.orderId || null}
+          onOrderMarkerPress={(orderId) => {
+            const found = availableOrders.find((o) => o.orderId === orderId);
+            if (found) {
+              setPreviewOrder(found);
+              setIsRadarCollapsed(false);
+            }
+          }}
+          orderMarkers={
+            isAvailable
+              ? processedOrders.map((o) => ({
+                  id: o.orderId,
+                  latitude: o.originPoint?.latitude || DEFAULT_CITY_CENTER.latitude,
+                  longitude: o.originPoint?.longitude || DEFAULT_CITY_CENTER.longitude,
+                  price: o.offeredPrice,
+                  serviceType: o.serviceType,
+                }))
+              : []
+          }
         />
       </View>
 
-      {/* Contenido Principal */}
-      <ScrollView className="flex-1 p-4">
+      {/* Panel Inferior Tipo Cortina con Contador de Ofertas */}
+      <View className={`flex-1 rounded-t-3xl -mt-3 shadow-2xl ${darkMode ? 'bg-slate-950' : 'bg-slate-50'}`}>
+        {/* Manija de Cortina Desplegable + Contador de Ofertas en Vivo */}
+        <TouchableOpacity
+          onPress={() => setIsRadarCollapsed((prev) => !prev)}
+          activeOpacity={0.8}
+          className={`px-4 pt-2.5 pb-2 border-b ${
+            darkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+          } rounded-t-3xl`}
+        >
+          <View className="w-12 h-1.5 bg-slate-300 rounded-full self-center mb-2" />
+          <View className="flex-row items-center justify-between gap-2">
+            <View className="flex-row items-center gap-2 flex-1 min-w-0">
+              <Text
+                className={`text-sm font-black flex-shrink ${darkMode ? 'text-white' : 'text-slate-900'}`}
+                numberOfLines={1}
+              >
+                📡 Radar de Pedidos Cercanos
+              </Text>
+              <View
+                className="px-2 py-0.5 rounded-full"
+                style={{ backgroundColor: processedOrders.length > 0 ? '#FF6B00' : '#64748B' }}
+              >
+                <Text className="text-[11px] font-black text-white">
+                  {isAvailable ? processedOrders.length : 0}
+                </Text>
+              </View>
+            </View>
+            <Text className="text-[11px] font-bold text-slate-500">
+              {isRadarCollapsed ? '🔼 Subir' : '🔽 Mapa'}
+            </Text>
+          </View>
+        </TouchableOpacity>
+
+        {/* Contenido Principal Deslizable */}
+        <ScrollView className="flex-1 p-4" contentContainerStyle={{ paddingBottom: 28 }}>
         {/* Sección: Pedidos Activos en Curso */}
         {activeOrders.length > 0 && (
           <View className="mb-6">
@@ -1017,22 +1106,22 @@ export default function CourierHomeScreen() {
           </View>
         )}
 
-        {/* Sección: Radar de Pedidos Disponibles */}
-        <View className="flex-row items-center justify-between mb-3">
-          <Text className={`text-base font-extrabold ${darkMode ? 'text-white' : 'text-slate-900'}`}>
-            Radar de Pedidos Cercanos {targetDestination ? `(${processedOrders.length})` : ''}
-          </Text>
-          {targetDestination && (
+        {/* Filtro activo de Modo Destino (si aplica) */}
+        {targetDestination && (
+          <View className="flex-row items-center justify-between mb-3">
+            <Text className={`text-xs font-bold ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+              Filtrado por sector:
+            </Text>
             <TouchableOpacity
               onPress={() => setDestModalVisible(true)}
               className="flex-row items-center gap-1 bg-emerald-500/20 px-2.5 py-1 rounded-full"
             >
-              <Text className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400">
-                🎯 {targetDestination}
+              <Text className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400" numberOfLines={1}>
+                🎯 {targetDestination} ({processedOrders.length})
               </Text>
             </TouchableOpacity>
-          )}
-        </View>
+          </View>
+        )}
 
         {!isAvailable ? (
           <View className={`border rounded-3xl p-8 items-center shadow-sm ${darkMode ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'}`}>
@@ -1106,25 +1195,40 @@ export default function CourierHomeScreen() {
                   </View>
                 )}
 
-                <View className="flex-row items-center justify-between mb-2">
-                  <View className="flex-row items-center gap-1.5">
+                <View className="flex-row items-center justify-between gap-2 mb-2">
+                  <View className="flex-row items-center gap-1.5 flex-1 min-w-0">
                     <Text className="text-base">
                       {getServiceIcon(order.serviceType)}
                     </Text>
-                    <Text className={`text-xs font-bold uppercase ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}>
+                    <Text
+                      className={`text-xs font-bold uppercase flex-shrink ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}
+                      numberOfLines={1}
+                    >
                       {formatServiceType(order.serviceType)}
                     </Text>
                   </View>
-                  <Text className="text-lg font-black text-primary">
-                    ${order.offeredPrice?.toLocaleString('es-CO')} COP
+                  <Text className="text-base font-black text-primary" numberOfLines={1}>
+                    ${Number(order.offeredPrice || 0).toLocaleString('es-CO')} COP
                   </Text>
                 </View>
 
-                <Text className={`text-xs mb-1 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
-                  📍 Desde (Recogida): <Text className={`font-semibold ${darkMode ? 'text-slate-200' : 'text-slate-800'}`}>{order.originAddress}</Text>
+                {!hasSufficientBalanceFor(order.offeredPrice) && (
+                  <TouchableOpacity
+                    onPress={() => router.push('/(courier)/wallet')}
+                    className="bg-rose-50 border border-rose-200 rounded-xl px-3 py-2 mb-2 flex-row items-center justify-between gap-2"
+                  >
+                    <Text className="text-[11px] font-bold text-rose-700 flex-1">
+                      ⚠️ Saldo insuficiente para esta oferta (límite -$4.000 COP)
+                    </Text>
+                    <Text className="text-[11px] font-black text-rose-800 underline">Recargar</Text>
+                  </TouchableOpacity>
+                )}
+
+                <Text className={`text-xs mb-1 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`} numberOfLines={2}>
+                  📍 Desde: <Text className={`font-semibold ${darkMode ? 'text-slate-200' : 'text-slate-800'}`}>{order.originAddress}</Text>
                 </Text>
-                <Text className={`text-xs font-semibold mb-2 ${darkMode ? 'text-slate-300' : 'text-slate-800'}`}>
-                  🏁 Hasta (Entrega): <Text className={`font-bold ${darkMode ? 'text-white' : 'text-slate-900'}`}>{order.destinationAddress}</Text>
+                <Text className={`text-xs font-semibold mb-2 ${darkMode ? 'text-slate-300' : 'text-slate-800'}`} numberOfLines={2}>
+                  🏁 Hasta: <Text className={`font-bold ${darkMode ? 'text-white' : 'text-slate-900'}`}>{order.destinationAddress}</Text>
                 </Text>
 
                 {/* Botón para previsualizar ruta en el mapa antes de aceptar */}
@@ -1262,7 +1366,7 @@ export default function CourierHomeScreen() {
                         <Button
                           title={`✅ Aceptar ($${hasSubmitted.amount.toLocaleString('es-CO')})`}
                           variant="primary"
-                          onPress={() => handleAcceptClientCounter(order.orderId, hasSubmitted.bidId)}
+                          onPress={() => handleAcceptClientCounter(order.orderId, hasSubmitted.bidId, hasSubmitted.amount)}
                           loading={loadingAction}
                           className="flex-1 py-2"
                         />
@@ -1305,7 +1409,7 @@ export default function CourierHomeScreen() {
                       <Button
                         title="Tomar Mandado (Directo)"
                         variant="primary"
-                        onPress={() => handleClaimErrand(order.orderId)}
+                        onPress={() => handleClaimErrand(order.orderId, order.offeredPrice)}
                         loading={loadingAction}
                         className="flex-1 py-2.5"
                       />
@@ -1336,7 +1440,8 @@ export default function CourierHomeScreen() {
             );
           })
         )}
-      </ScrollView>
+        </ScrollView>
+      </View>
 
       <UniversalBottomSheet
         visible={destModalVisible}
@@ -1482,9 +1587,11 @@ export default function CourierHomeScreen() {
           orderId={selectedOrderIdForChat}
           currentUserId={user?.id || ''}
           counterpartName="Cliente"
+          onMessagesRead={refreshUnreadChatsCount}
           onClose={() => {
             setChatModalVisible(false);
             setSelectedOrderIdForChat(null);
+            refreshUnreadChatsCount();
           }}
         />
       )}
@@ -1526,6 +1633,7 @@ export default function CourierHomeScreen() {
         visible={profileModalVisible}
         onClose={() => setProfileModalVisible(false)}
         onOpenRatings={() => setRatingsModalVisible(true)}
+        onOpenWallet={() => router.push('/(courier)/wallet')}
       />
 
       <DailyEarningsModal

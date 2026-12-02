@@ -175,4 +175,59 @@ describe('Negociación Bidireccional y Disponibilidad en Tiempo Real', () => {
     );
     expect(socketEvents.syncCourierAvailability).toHaveBeenCalledWith('courier-1', false);
   });
+
+  it('debe rechazar una oferta si la comisión proyectada deja al conductor por debajo de -$4.000 COP', async () => {
+    const queryMock = db.query as jest.Mock;
+    queryMock.mockResolvedValueOnce({
+      rows: [
+        {
+          fullName: 'Carlos Moto',
+          status: 'ACTIVE',
+          walletBalance: -3500,
+          ratingAvg: 4.9,
+          avatarUrl: null,
+          vehicleType: 'MOTO',
+          vehiclePlate: 'ABC-123',
+          vehicleModel: null,
+          vehicleColor: null,
+          activeOrdersCount: 0,
+        },
+      ],
+    });
+
+    await expect(
+      biddingService.submitBid('courier-1', {
+        orderId: 'order-1',
+        bidAmount: 10000, // comisión 10% = 1.000 -> -3.500 - 1.000 = -4.500 < -4.000
+        etaMinutes: 8,
+      })
+    ).rejects.toThrow(/Saldo insuficiente/i);
+  });
+
+  it('debe impedir que el cliente acepte su propia contraoferta antes de que el conductor responda', async () => {
+    const mockClient = {
+      query: jest
+        .fn()
+        // 1. Orden en SEARCHING del cliente
+        .mockResolvedValueOnce({ rows: [{ id: 'order-1', clientId: 'client-1', status: 'SEARCHING' }] })
+        // 2. Bid cuya última oferta fue hecha por el CLIENTE
+        .mockResolvedValueOnce({
+          rows: [
+            {
+              id: 'bid-1',
+              courierId: 'courier-1',
+              bidAmount: 7000,
+              status: 'PENDING',
+              lastOfferedBy: 'CLIENT',
+            },
+          ],
+        }),
+    };
+
+    (db.transaction as jest.Mock).mockImplementationOnce(async (cb: any) => cb(mockClient));
+
+    await expect(
+      biddingService.acceptBid('client-1', { orderId: 'order-1', bidId: 'bid-1' })
+    ).rejects.toThrow(/esperar a que el conductor acepte/i);
+  });
 });

@@ -33,6 +33,21 @@ export const chatController = {
     }
   },
 
+  async markAsRead(req: Request, res: Response): Promise<void> {
+    try {
+      if (!req.user) {
+        res.status(401).json({ error: 'No autenticado' });
+        return;
+      }
+      const { orderId } = req.params;
+      const result = await chatService.markOrderMessagesAsRead(orderId, req.user.id);
+      res.json(result);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Error marcando mensajes como leídos';
+      res.status(400).json({ error: message });
+    }
+  },
+
   async getUserChats(req: Request, res: Response): Promise<void> {
     try {
       if (!req.user) {
