@@ -24,7 +24,13 @@ import { getSocket, joinOrderRoom, onSocketConnect } from '../../services/socket
 import { locationTracker } from '../../services/locationTracker';
 import { soundNotification } from '../../services/soundNotification';
 import { notificationService } from '../../services/notificationService';
-import { routeDeviationService } from '../../services/routeDeviationService';
+import {
+  routeDeviationService,
+  computeBearingDegrees,
+  getDeviationPolicy,
+  haversineDistanceMeters,
+} from '../../services/routeDeviationService';
+import { routingService } from '../../services/routingService';
 import { geocodingService, DEFAULT_CITY_CENTER, haversineKm } from '../../services/geocodingService';
 import { versionService, VersionCheckResult } from '../../services/versionService';
 import {
@@ -108,17 +114,24 @@ export default function ClientHomeScreen() {
   const [soundEnabled, setSoundEnabled] = useState(() => soundNotification.isSoundEnabled());
   const [isCurtainCollapsed, setIsCurtainCollapsed] = useState(false);
   const [activeRouteCoords, setActiveRouteCoords] = useState<[number, number][]>([]);
+  const [courierTrail, setCourierTrail] = useState<[number, number][]>([]);
   const [deviationAlert, setDeviationAlert] = useState<{
     visible: boolean;
     distanceMeters: number;
-  }>({ visible: false, distanceMeters: 0 });
+    thresholdMeters: number;
+    serviceType?: ServiceType;
+  }>({ visible: false, distanceMeters: 0, thresholdMeters: 220 });
 
   const lastChatMsgIdRef = useRef<string | null>(null);
   const chatVisibleRef = useRef<boolean>(false);
   const userLocationRef = useRef<GeoPoint | null>(userLocation);
   const activeOrderRef = useRef<ServiceOrder | null>(activeOrder);
   const activeRouteCoordsRef = useRef<[number, number][]>([]);
+  const plannedRouteCoordsRef = useRef<[number, number][]>([]);
+  const plannedPhaseKeyRef = useRef<string>('');
+  const lastCourierLocRef = useRef<{ latitude: number; longitude: number; bearing?: number } | null>(null);
   const consecutiveDeviationsRef = useRef<number>(0);
+  const lastDeviationAlertAtRef = useRef<number>(0);
 
   useEffect(() => {
     userLocationRef.current = userLocation;
@@ -147,6 +160,202 @@ export default function ClientHomeScreen() {
   useEffect(() => {
     activeRouteCoordsRef.current = activeRouteCoords;
   }, [activeRouteCoords]);
+
+  // Calcular y conservar la ruta oficial de referencia por fase (recogida / entrega)
+  // para detectar desvíos aunque el mapa recalcule dinámicamente la ruta desde el vehículo.
+  useEffect(() => {
+    const order = activeOrder;
+    const activeStatuses = ['ACCEPTED', 'ARRIVED_AT_ORIGIN', 'PURCHASING', 'PICKED_UP', 'IN_TRANSIT'];
+    if (!order || !activeStatuses.includes(order.status)) {
+      plannedPhaseKeyRef.current = '';
+      plannedRouteCoordsRef.current = [];
+      consecutiveDeviationsRef.current = 0;
+      lastDeviationAlertAtRef.current = 0;
+      if (!order) {
+        lastCourierLocRef.current = null;
+        setCourierTrail([]);
+      }
+      return;
+    }
+
+    const isDeliveryPhase = ['PICKED_UP', 'IN_TRANSIT'].includes(order.status);
+    const phase = isDeliveryPhase ? 'delivery' : 'pickup';
+    const phaseKey = `${order.id}_${phase}`;
+    if (plannedPhaseKeyRef.current === phaseKey && plannedRouteCoordsRef.current.length >= 2) {
+      return;
+    }
+
+    const startPt = isDeliveryPhase
+      ? order.originPoint || lastCourierLocRef.current
+      : lastCourierLocRef.current || order.originPoint;
+    const endPt = isDeliveryPhase ? order.destinationPoint : order.originPoint;
+
+    if (!startPt || !endPt) return;
+
+    const distMeters = haversineDistanceMeters(
+      startPt.latitude,
+      startPt.longitude,
+      endPt.latitude,
+      endPt.longitude
+    );
+    if (distMeters < 25) return;
+
+    plannedPhaseKeyRef.current = phaseKey;
+    consecutiveDeviationsRef.current = 0;
+    lastDeviationAlertAtRef.current = 0;
+
+    let cancelled = false;
+    routingService.getStreetRoute(startPt, endPt).then((res) => {
+      if (!cancelled && res.coordinates.length >= 2) {
+        plannedRouteCoordsRef.current = res.coordinates;
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeOrder?.id, activeOrder?.status, courierLocation?.latitude, courierLocation?.longitude]);
+
+  // Procesar posición en vivo del conductor (desde Socket.IO o respaldo HTTP):
+  // actualiza rumbo real, rastro recorrido y evalúa desvío inteligente según tipo de servicio.
+  const processCourierPositionUpdate = (
+    rawLoc: { latitude: number; longitude: number; bearing?: number }
+  ) => {
+    if (
+      !rawLoc ||
+      !Number.isFinite(rawLoc.latitude) ||
+      !Number.isFinite(rawLoc.longitude)
+    ) {
+      return;
+    }
+
+    const prevLoc = lastCourierLocRef.current;
+    let resolvedBearing =
+      typeof rawLoc.bearing === 'number' && Number.isFinite(rawLoc.bearing) && rawLoc.bearing > 0
+        ? rawLoc.bearing
+        : prevLoc?.bearing || 0;
+
+    let movedMeters = 0;
+    if (prevLoc) {
+      movedMeters = haversineDistanceMeters(
+        prevLoc.latitude,
+        prevLoc.longitude,
+        rawLoc.latitude,
+        rawLoc.longitude
+      );
+      if (
+        (!rawLoc.bearing || rawLoc.bearing <= 0) &&
+        movedMeters >= 3
+      ) {
+        resolvedBearing = Math.round(
+          computeBearingDegrees(
+            prevLoc.latitude,
+            prevLoc.longitude,
+            rawLoc.latitude,
+            rawLoc.longitude
+          )
+        );
+      }
+    }
+
+    const enrichedLoc = {
+      latitude: rawLoc.latitude,
+      longitude: rawLoc.longitude,
+      bearing: resolvedBearing,
+    };
+
+    lastCourierLocRef.current = enrichedLoc;
+    setCourierLocation(enrichedLoc);
+
+    // Registrar rastro de recorrido real cada >= 8m para visualizar giros y atajos en el mapa
+    setCourierTrail((prev) => {
+      if (prev.length === 0) {
+        return [[enrichedLoc.longitude, enrichedLoc.latitude]];
+      }
+      const lastPt = prev[prev.length - 1];
+      const delta = haversineDistanceMeters(
+        lastPt[1],
+        lastPt[0],
+        enrichedLoc.latitude,
+        enrichedLoc.longitude
+      );
+      if (delta < 8) return prev;
+      return [...prev, [enrichedLoc.longitude, enrichedLoc.latitude] as [number, number]].slice(-250);
+    });
+
+    // Evaluación de Desvío de Ruta en tiempo real (estricto en Transporte, tolerante a atajos en Domicilio/Mandado)
+    const current = activeOrderRef.current;
+    if (
+      current &&
+      ['ACCEPTED', 'ARRIVED_AT_ORIGIN', 'PURCHASING', 'PICKED_UP', 'IN_TRANSIT'].includes(current.status)
+    ) {
+      const isDeliveryPhase = ['PICKED_UP', 'IN_TRANSIT'].includes(current.status);
+      const targetPoint = isDeliveryPhase ? current.destinationPoint : current.originPoint;
+
+      const routeToCheck =
+        plannedRouteCoordsRef.current.length >= 2
+          ? plannedRouteCoordsRef.current
+          : activeRouteCoordsRef.current.length >= 2
+          ? activeRouteCoordsRef.current
+          : isDeliveryPhase && current.originPoint && current.destinationPoint
+          ? [
+              [current.originPoint.longitude, current.originPoint.latitude] as [number, number],
+              [current.destinationPoint.longitude, current.destinationPoint.latitude] as [number, number],
+            ]
+          : [];
+
+      if (routeToCheck.length >= 2) {
+        const policy = getDeviationPolicy(current.serviceType);
+        const check = routeDeviationService.checkDeviation(
+          { latitude: enrichedLoc.latitude, longitude: enrichedLoc.longitude },
+          routeToCheck,
+          targetPoint,
+          undefined,
+          current.serviceType
+        );
+
+        if (check.isDeviated) {
+          consecutiveDeviationsRef.current += 1;
+          const now = Date.now();
+          if (
+            consecutiveDeviationsRef.current >= policy.requiredConsecutivePings &&
+            now - lastDeviationAlertAtRef.current >= 60000
+          ) {
+            lastDeviationAlertAtRef.current = now;
+            const roundedDist = Math.round(check.distanceMeters);
+            const isTransport = current.serviceType === 'TRANSPORT';
+            setDeviationAlert({
+              visible: true,
+              distanceMeters: roundedDist,
+              thresholdMeters: check.thresholdMeters,
+              serviceType: current.serviceType,
+            });
+            setActiveNotification({
+              id: `deviation_${current.id}`,
+              updatedAt: now,
+              type: 'STATUS',
+              title: isTransport ? '⚠️ Alerta de Desvío de Ruta' : '🗺️ Ruta alterna detectada',
+              message: isTransport
+                ? `El conductor se alejó ~${roundedDist}m de la ruta oficial. Verifica su ubicación en vivo.`
+                : `El domiciliario tomó una vía alterna (~${roundedDist}m). Sigue su recorrido en vivo en el mapa.`,
+            });
+            notificationService.showSystemNotification({
+              title: isTransport ? '⚠️ Alerta de Desvío de Ruta' : '🗺️ Ruta alterna detectada',
+              body: isTransport
+                ? `El conductor se alejó ~${roundedDist}m del trayecto acordado.`
+                : `El domiciliario se desvió ~${roundedDist}m (puede ser un atajo). Revisa el mapa en vivo.`,
+              sound: true,
+              groupKey: `deviation_${current.id}`,
+              data: { orderId: current.id, type: 'ROUTE_DEVIATION' },
+            });
+            soundNotification.playChime();
+          }
+        } else {
+          consecutiveDeviationsRef.current = 0;
+        }
+      }
+    }
+  };
 
   // Función explícita para capturar GPS del cliente y asignarlo al campo indicado ('origin' | 'dest' | auto según servicio)
   const handleCaptureGps = async (targetField?: 'origin' | 'dest') => {
@@ -299,10 +508,11 @@ export default function ClientHomeScreen() {
           if (!isMounted || !res.data?.order) return;
           const o = res.data.order;
           setActiveOrder(o);
+          activeOrderRef.current = o;
           if (res.data.courier) {
             setAssignedCourier(res.data.courier);
             if (res.data.courier.currentLocation) {
-              setCourierLocation(res.data.courier.currentLocation);
+              processCourierPositionUpdate(res.data.courier.currentLocation);
             }
           }
           if (Array.isArray(res.data.bids)) setIncomingBids(res.data.bids);
@@ -343,29 +553,32 @@ export default function ClientHomeScreen() {
     };
   }, []);
 
-  // Respaldo de sincronización cada 5s durante SEARCHING (ofertas) o viaje en curso (ubicación/estado)
+  // Respaldo de sincronización cada 3.5s durante viaje en curso (o 5s en SEARCHING)
+  // Garantiza movimiento vivo del vehículo y detección de desvíos incluso ante microcortes de socket.
   useEffect(() => {
     if (!activeOrder?.id) return;
-    const syncStatuses = ['SEARCHING', 'ACCEPTED', 'ARRIVED_AT_ORIGIN', 'PICKED_UP', 'IN_TRANSIT'];
+    const syncStatuses = ['SEARCHING', 'ACCEPTED', 'ARRIVED_AT_ORIGIN', 'PURCHASING', 'PICKED_UP', 'IN_TRANSIT'];
     if (!syncStatuses.includes(activeOrder.status)) return;
 
+    const pollMs = activeOrder.status === 'SEARCHING' ? 5000 : 3500;
     const interval = setInterval(async () => {
       try {
         const res = await api.get<any>('/api/orders/my-active');
+        if (res.data?.order?.status && res.data.order.status !== activeOrderRef.current?.status) {
+          setActiveOrder(res.data.order);
+          activeOrderRef.current = res.data.order;
+        }
         if (res.data?.courier) {
           setAssignedCourier(res.data.courier);
           if (res.data.courier.currentLocation) {
-            setCourierLocation(res.data.courier.currentLocation);
+            processCourierPositionUpdate(res.data.courier.currentLocation);
           }
         }
         if (Array.isArray(res.data?.bids) && res.data?.order?.status === 'SEARCHING') {
           setIncomingBids(res.data.bids);
         }
-        if (res.data?.order?.status && res.data.order.status !== activeOrderRef.current?.status) {
-          setActiveOrder(res.data.order);
-        }
       } catch (_) {}
-    }, 5000);
+    }, pollMs);
 
     return () => clearInterval(interval);
   }, [activeOrder?.id, activeOrder?.status]);
@@ -518,13 +731,34 @@ export default function ClientHomeScreen() {
 
     const handleAssigned = (payload: SocketOrderAssignedPayload) => {
       setAssignedCourier(payload.courier);
-      setActiveOrder((prev) => (prev ? {
-        ...prev,
-        status: 'ACCEPTED',
-        agreedPrice: payload.agreedPrice,
-        courierId: payload.courier.id,
-      } : null));
+      setActiveOrder((prev) => {
+        const next = prev
+          ? {
+              ...prev,
+              status: 'ACCEPTED' as const,
+              agreedPrice: payload.agreedPrice,
+              courierId: payload.courier.id,
+            }
+          : null;
+        activeOrderRef.current = next;
+        return next;
+      });
       setIncomingBids([]);
+      setCourierTrail([]);
+      joinOrderRoom(payload.orderId);
+
+      // Hidratar inmediatamente la ubicación actual del conductor asignado
+      api
+        .get<any>('/api/orders/my-active')
+        .then((res) => {
+          if (res.data?.courier) {
+            setAssignedCourier(res.data.courier);
+            if (res.data.courier.currentLocation) {
+              processCourierPositionUpdate(res.data.courier.currentLocation);
+            }
+          }
+        })
+        .catch(() => {});
 
       setActiveNotification({
         id: `assigned_${payload.orderId}`,
@@ -602,49 +836,11 @@ export default function ClientHomeScreen() {
     const handleLocationFeed = (feed: { orderId: string; latitude: number; longitude: number; bearing?: number }) => {
       const current = activeOrderRef.current;
       if (!current || feed.orderId === current.id) {
-        setCourierLocation({ latitude: feed.latitude, longitude: feed.longitude, bearing: feed.bearing });
-
-        // Verificación de Desvío de Ruta en tiempo real
-        if (
-          current &&
-          (current.status === 'ACCEPTED' ||
-            current.status === 'ARRIVED_AT_ORIGIN' ||
-            current.status === 'PICKED_UP' ||
-            current.status === 'IN_TRANSIT')
-        ) {
-          const routeToCheck =
-            activeRouteCoordsRef.current.length > 0
-              ? activeRouteCoordsRef.current
-              : current.originPoint && current.destinationPoint
-              ? [
-                  [current.originPoint.longitude, current.originPoint.latitude] as [number, number],
-                  [current.destinationPoint.longitude, current.destinationPoint.latitude] as [number, number],
-                ]
-              : [];
-
-          if (routeToCheck.length >= 2) {
-            const check = routeDeviationService.checkDeviation(
-              { latitude: feed.latitude, longitude: feed.longitude },
-              routeToCheck,
-              current.destinationPoint,
-              450 // Margen de 450 metros
-            );
-
-            if (check.isDeviated) {
-              consecutiveDeviationsRef.current += 1;
-              if (consecutiveDeviationsRef.current >= 2) {
-                // Al menos 2 pings consecutivos para descartar saltos temporales
-                setDeviationAlert({
-                  visible: true,
-                  distanceMeters: Math.round(check.distanceMeters),
-                });
-                soundNotification.playChime();
-              }
-            } else {
-              consecutiveDeviationsRef.current = 0;
-            }
-          }
-        }
+        processCourierPositionUpdate({
+          latitude: feed.latitude,
+          longitude: feed.longitude,
+          bearing: feed.bearing,
+        });
       }
     };
 
@@ -658,6 +854,10 @@ export default function ClientHomeScreen() {
       setRatingVisible(true);
       setActiveOrder(null);
       setCourierLocation(null);
+      setCourierTrail([]);
+      lastCourierLocRef.current = null;
+      plannedRouteCoordsRef.current = [];
+      plannedPhaseKeyRef.current = '';
       setAssignedCourier(null);
       setIncomingBids([]);
 
@@ -681,6 +881,10 @@ export default function ClientHomeScreen() {
         setActiveOrder(null);
         setIncomingBids([]);
         setCourierLocation(null);
+        setCourierTrail([]);
+        lastCourierLocRef.current = null;
+        plannedRouteCoordsRef.current = [];
+        plannedPhaseKeyRef.current = '';
         setAssignedCourier(null);
 
         // Limpiar mapa y ruta
@@ -780,6 +984,10 @@ export default function ClientHomeScreen() {
       setActiveOrder(null);
       setIncomingBids([]);
       setCourierLocation(null);
+      setCourierTrail([]);
+      lastCourierLocRef.current = null;
+      plannedRouteCoordsRef.current = [];
+      plannedPhaseKeyRef.current = '';
       setAssignedCourier(null);
       setDestPoint(null);
       setDestAddress('');
@@ -899,6 +1107,19 @@ export default function ClientHomeScreen() {
     router.replace('/(auth)/login');
   };
 
+  // Rutado dinámico por fase: muestra al conductor moviéndose en vivo y recalculando ruta hacia recogida o entrega
+  const isOrderInActiveTrip = Boolean(
+    activeOrder &&
+      ['ACCEPTED', 'ARRIVED_AT_ORIGIN', 'PURCHASING', 'PICKED_UP', 'IN_TRANSIT'].includes(activeOrder.status)
+  );
+  const isPickupPhase = Boolean(
+    activeOrder && ['ACCEPTED', 'ARRIVED_AT_ORIGIN', 'PURCHASING'].includes(activeOrder.status)
+  );
+  const mapDestination = isPickupPhase
+    ? activeOrder?.originPoint || originPoint
+    : activeOrder?.destinationPoint || destPoint;
+  const mapLiveRouteOrigin = isOrderInActiveTrip && courierLocation ? courierLocation : null;
+
   return (
     <View className="flex-1 bg-slate-50">
       {/* Notificación Flotante Superior (Estilo Push / Celular) */}
@@ -964,19 +1185,19 @@ export default function ClientHomeScreen() {
       {/* Mitad Superior: Mapa Universal Interactivo con Cortina Desplegable */}
       <View className={`${isCurtainCollapsed ? 'h-[75%]' : 'h-[42%]'} w-full relative transition-all duration-300`}>
         <UniversalMap
-          center={activeOrder?.originPoint || originPoint || destPoint || userLocation || DEFAULT_CITY_CENTER}
+          center={courierLocation || activeOrder?.originPoint || originPoint || destPoint || userLocation || DEFAULT_CITY_CENTER}
           origin={activeOrder?.originPoint || originPoint}
-          destination={activeOrder?.destinationPoint || destPoint}
+          liveRouteOrigin={mapLiveRouteOrigin}
+          destination={mapDestination}
           intermediateStops={intermediateStops.map((s) => s.point)}
           courierLocation={courierLocation}
+          courierVehicleType={assignedCourier?.vehicleType}
+          courierTrail={courierTrail}
           userLocation={userLocation}
-          nearbyCouriers={nearbyCouriers}
+          nearbyCouriers={isOrderInActiveTrip ? [] : nearbyCouriers}
           isSearching={activeOrder?.status === 'SEARCHING'}
           darkMode={darkMode}
-          navigationMode={Boolean(
-            activeOrder &&
-              ['ACCEPTED', 'ARRIVED_AT_ORIGIN', 'PICKED_UP', 'IN_TRANSIT'].includes(activeOrder.status)
-          )}
+          navigationMode={isOrderInActiveTrip && Boolean(courierLocation)}
           onRouteCalculated={(coords) => setActiveRouteCoords(coords)}
           onMapClick={async (point) => {
             if (!activeOrder) {
@@ -1781,20 +2002,40 @@ export default function ClientHomeScreen() {
         maxWidth={380}
       >
         <View className="w-full">
-          <View className="w-16 h-16 bg-amber-100 rounded-full items-center justify-center self-center mb-3">
-            <Text className="text-3xl">⚠️</Text>
+          <View
+            className={`w-16 h-16 ${
+              deviationAlert.serviceType === 'TRANSPORT' ? 'bg-rose-100' : 'bg-amber-100'
+            } rounded-full items-center justify-center self-center mb-3`}
+          >
+            <Text className="text-3xl">
+              {deviationAlert.serviceType === 'TRANSPORT' ? '🚨' : '🗺️'}
+            </Text>
           </View>
 
           <Text className="text-xl font-black text-slate-900 text-center mb-1">
-            Alerta de Desvío de Ruta
+            {deviationAlert.serviceType === 'TRANSPORT'
+              ? 'Alerta de Desvío de Ruta'
+              : 'Ruta Alterna Detectada'}
           </Text>
 
           <Text className="text-xs text-slate-600 text-center mb-4 leading-relaxed">
-            Detectamos que el conductor se ha alejado{' '}
-            <Text className="font-extrabold text-amber-700">
-              ~{deviationAlert.distanceMeters} metros
-            </Text>{' '}
-            del trayecto oficial pactado hacia tu destino. ¿Deseas verificar la ruta, contactarlo o alertar a seguridad?
+            {deviationAlert.serviceType === 'TRANSPORT' ? (
+              <>
+                Detectamos que el conductor se ha alejado{' '}
+                <Text className="font-extrabold text-rose-700">
+                  ~{deviationAlert.distanceMeters} metros
+                </Text>{' '}
+                del trayecto oficial pactado hacia tu destino. ¿Deseas verificar la ruta, contactarlo o alertar a seguridad?
+              </>
+            ) : (
+              <>
+                El domiciliario se alejó{' '}
+                <Text className="font-extrabold text-amber-700">
+                  ~{deviationAlert.distanceMeters} metros
+                </Text>{' '}
+                de la ruta sugerida. En domicilios es común tomar atajos, pero seguimos mostrando su movimiento y nueva ruta en vivo.
+              </>
+            )}
           </Text>
 
           <View className="gap-2">
@@ -1821,25 +2062,27 @@ export default function ClientHomeScreen() {
               className="py-2.5"
             />
 
-            <Button
-              title="🚨 Llamar a la Policía (Línea 123)"
-              variant="danger"
-              onPress={() => {
-                Linking.openURL('tel:123').catch(() => {});
-              }}
-              className="py-2.5"
-            />
+            {deviationAlert.serviceType === 'TRANSPORT' && (
+              <Button
+                title="🚨 Llamar a la Policía (Línea 123)"
+                variant="danger"
+                onPress={() => {
+                  Linking.openURL('tel:123').catch(() => {});
+                }}
+                className="py-2.5"
+              />
+            )}
 
             <Button
-              title="📲 Compartir Alerta SOS por WhatsApp"
+              title="📲 Compartir Recorrido en Vivo por WhatsApp"
               variant="secondary"
               onPress={() => {
                 const trackingUrl =
-                  typeof window !== 'undefined'
+                  Platform.OS === 'web' && typeof window !== 'undefined' && window.location?.origin
                     ? `${window.location.origin}/track/${activeOrder?.id}`
-                    : `https://domy.app/track/${activeOrder?.id}`;
+                    : `https://domiapp.adhsolutions.tech/track/${activeOrder?.id}`;
                 const text = encodeURIComponent(
-                  `⚠️ ¡ALERTA DE SEGURIDAD! El conductor de mi viaje DOMY se ha desviado ~${deviationAlert.distanceMeters}m de la ruta hacia el destino. Sigue mi trayecto en vivo aquí: ${trackingUrl}`
+                  `🚨 ¡ALERTA DE SEGURIDAD! El conductor de mi servicio DOMY se ha desviado ~${deviationAlert.distanceMeters}m de la ruta hacia el destino. Sigue mi trayecto en vivo aquí: ${trackingUrl}`
                 );
                 Linking.openURL(`https://wa.me/?text=${text}`).catch(() => {});
               }}
@@ -1859,9 +2102,15 @@ export default function ClientHomeScreen() {
             )}
 
             <Button
-              title="Entendido (Ruta acordada)"
+              title="Entendido (Seguir nueva ruta)"
               variant="outline"
-              onPress={() => setDeviationAlert((prev) => ({ ...prev, visible: false }))}
+              onPress={() => {
+                if (activeRouteCoordsRef.current.length >= 2) {
+                  plannedRouteCoordsRef.current = activeRouteCoordsRef.current;
+                }
+                consecutiveDeviationsRef.current = 0;
+                setDeviationAlert((prev) => ({ ...prev, visible: false }));
+              }}
               className="mt-1 py-2"
             />
           </View>

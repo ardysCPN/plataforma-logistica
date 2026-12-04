@@ -3,6 +3,7 @@ import { getSocket } from './socket';
 import { appStorage } from './storage';
 import { api } from './api';
 import { notificationService } from './notificationService';
+import { computeBearingDegrees, haversineDistanceMeters } from './routeDeviationService';
 import { SOCKET_EVENTS } from '@plataforma/shared';
 
 let Location: any = null;
@@ -32,6 +33,8 @@ let activeOrdersList: string[] = [];
 const locationListeners = new Set<LocationListener>();
 let lastHttpHeartbeatAt = 0;
 let lastBackgroundOrderPollAt = 0;
+let lastEmitAt = 0;
+let lastKnownPoint: { latitude: number; longitude: number; bearing: number } | null = null;
 
 export const markOrderIdsAsSeen = (orderIds: string[]) => {
   const existing = appStorage.getJSON<string[]>('seen_order_ids') || [];
@@ -115,20 +118,60 @@ const notifyLocationListeners = (point: LiveLocationPoint) => {
   });
 };
 
-const sendCourierLocationUpdate = async (coords: LiveLocationPoint) => {
+const resolveSmartBearing = (rawHeading: number, latitude: number, longitude: number): number => {
+  if (typeof rawHeading === 'number' && Number.isFinite(rawHeading) && rawHeading > 0) {
+    return rawHeading;
+  }
+  if (lastKnownPoint) {
+    const movedMeters = haversineDistanceMeters(
+      lastKnownPoint.latitude,
+      lastKnownPoint.longitude,
+      latitude,
+      longitude
+    );
+    if (movedMeters >= 3) {
+      return Math.round(
+        computeBearingDegrees(lastKnownPoint.latitude, lastKnownPoint.longitude, latitude, longitude)
+      );
+    }
+    return lastKnownPoint.bearing;
+  }
+  return 0;
+};
+
+const sendCourierLocationUpdate = async (coords: LiveLocationPoint, forceImmediate = false) => {
+  const now = Date.now();
+  // Evitar emisiones duplicadas demasiado seguidas cuando foreground + background disparan a la vez
+  if (!forceImmediate && now - lastEmitAt < 1800) {
+    return;
+  }
+  lastEmitAt = now;
+
+  const computedBearing = resolveSmartBearing(coords.bearing, coords.latitude, coords.longitude);
+  const enrichedCoords: LiveLocationPoint = {
+    ...coords,
+    bearing: computedBearing,
+  };
+
+  lastKnownPoint = {
+    latitude: enrichedCoords.latitude,
+    longitude: enrichedCoords.longitude,
+    bearing: enrichedCoords.bearing,
+  };
+
   appStorage.setJSON('last_known_location', {
-    latitude: coords.latitude,
-    longitude: coords.longitude,
+    latitude: enrichedCoords.latitude,
+    longitude: enrichedCoords.longitude,
   });
 
-  notifyLocationListeners(coords);
+  notifyLocationListeners(enrichedCoords);
 
   const storedOrders = await appStorage.getJSONAsync<string[]>('active_order_ids');
   const activeOrderIds =
     Array.isArray(storedOrders) && storedOrders.length > 0 ? storedOrders : activeOrdersList;
 
   const payload = {
-    ...coords,
+    ...enrichedCoords,
     activeOrderIds,
   };
 
@@ -144,10 +187,9 @@ const sendCourierLocationUpdate = async (coords: LiveLocationPoint) => {
     sentViaSocket = false;
   }
 
-  // 2. Puente HTTP de respaldo: siempre si el socket está dormido/en segundo plano,
-  //    o cada 10s como latido de persistencia en BD cuando está conectado por socket.
-  const now = Date.now();
-  const shouldPostHttp = !sentViaSocket || now - lastHttpHeartbeatAt >= 10000;
+  // 2. Puente HTTP de respaldo: siempre si el socket está dormido/desconectado o forzado,
+  //    o cada 6s como latido de persistencia para máxima fluidez en entregas activas.
+  const shouldPostHttp = forceImmediate || !sentViaSocket || now - lastHttpHeartbeatAt >= 6000;
   const token = await appStorage.getItemAsync('auth_token');
   if (token) {
     if (shouldPostHttp) {
@@ -198,6 +240,7 @@ if (Platform.OS !== 'web' && TaskManager) {
 let webWatchId: number | null = null;
 let webPollInterval: ReturnType<typeof setInterval> | null = null;
 let nativeWatchSubscription: { remove: () => void } | null = null;
+let nativeHeartbeatInterval: ReturnType<typeof setInterval> | null = null;
 
 export const locationTracker = {
   getCachedLocation(): { latitude: number; longitude: number } | null {
@@ -344,9 +387,31 @@ export const locationTracker = {
     }
   },
 
+  /**
+   * Fuerza un envío inmediato de la posición GPS actual del conductor al servidor y al cliente.
+   * Ideal al aceptar un servicio o cambiar de estado (Llegué / Recogido / En ruta).
+   */
+  async emitCurrentLocationNow(): Promise<void> {
+    const loc = await this.getCurrentLocation();
+    if (loc) {
+      await sendCourierLocationUpdate(
+        {
+          latitude: loc.latitude,
+          longitude: loc.longitude,
+          bearing: loc.bearing || 0,
+          speed: 0,
+        },
+        true
+      );
+    }
+  },
+
   async startTracking(orderIds: string[] = []) {
     activeOrdersList = orderIds;
     appStorage.setJSON('active_order_ids', orderIds);
+
+    // Emitir posición actual de inmediato para que el cliente vea al conductor sin demora
+    this.emitCurrentLocationNow().catch(() => {});
 
     if (Platform.OS === 'web') {
       if (typeof navigator !== 'undefined' && 'geolocation' in navigator) {
@@ -371,66 +436,95 @@ export const locationTracker = {
         webWatchId = navigator.geolocation.watchPosition(
           emitPosition,
           (err) => console.warn('Error rastreando GPS web:', err.message),
-          { enableHighAccuracy: true, maximumAge: 2500, timeout: 8000 }
+          { enableHighAccuracy: true, maximumAge: 2000, timeout: 8000 }
         );
 
         webPollInterval = setInterval(() => {
           navigator.geolocation.getCurrentPosition(
             emitPosition,
             () => {},
-            { enableHighAccuracy: true, maximumAge: 2500, timeout: 5000 }
+            { enableHighAccuracy: true, maximumAge: 2000, timeout: 5000 }
           );
-        }, 4000);
+        }, 3500);
       }
       return;
     }
 
     if (!Location) return;
+
+    // 1. SIEMPRE mantener watchPositionAsync activo en primer plano (garantiza movimiento fluido cada 2s
+    //    en TODOS los celulares Android incluso si el OEM retrasa tareas de fondo o solo hay permiso primer plano)
+    try {
+      if (!nativeWatchSubscription) {
+        nativeWatchSubscription = await Location.watchPositionAsync(
+          {
+            accuracy: Location.Accuracy.BestForNavigation,
+            timeInterval: 2000,
+            distanceInterval: 2,
+          },
+          (location: any) => {
+            sendCourierLocationUpdate({
+              latitude: location.coords.latitude,
+              longitude: location.coords.longitude,
+              bearing:
+                typeof location.coords.heading === 'number' && location.coords.heading >= 0
+                  ? location.coords.heading
+                  : 0,
+              speed:
+                typeof location.coords.speed === 'number' && location.coords.speed >= 0
+                  ? location.coords.speed
+                  : 0,
+            }).catch(() => {});
+          }
+        );
+      }
+    } catch (watchErr) {
+      console.warn('Error iniciando watchPositionAsync:', watchErr);
+    }
+
+    // 2. Latido de seguridad cada 6s si ningún sensor disparó (ej. parado en semáforo o GPS OEM pausado)
+    if (!nativeHeartbeatInterval) {
+      nativeHeartbeatInterval = setInterval(() => {
+        if (Date.now() - lastEmitAt >= 5500) {
+          Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High })
+            .then((loc: any) => {
+              if (loc?.coords) {
+                sendCourierLocationUpdate({
+                  latitude: loc.coords.latitude,
+                  longitude: loc.coords.longitude,
+                  bearing: typeof loc.coords.heading === 'number' && loc.coords.heading >= 0 ? loc.coords.heading : 0,
+                  speed: typeof loc.coords.speed === 'number' && loc.coords.speed >= 0 ? loc.coords.speed : 0,
+                }).catch(() => {});
+              }
+            })
+            .catch(() => {});
+        }
+      }, 6000);
+    }
+
+    // 3. Servicio Foreground en segundo plano para continuidad total con pantalla bloqueada
     try {
       const hasStarted = await Location.hasStartedLocationUpdatesAsync(LOCATION_TASK_NAME);
       if (!hasStarted) {
         await Location.startLocationUpdatesAsync(LOCATION_TASK_NAME, {
           accuracy: Location.Accuracy.BestForNavigation,
           timeInterval: 3000,
-          distanceInterval: 3,
-          deferredUpdatesInterval: 3000,
-          deferredUpdatesDistance: 3,
+          distanceInterval: 2,
+          deferredUpdatesInterval: 0,
+          deferredUpdatesDistance: 0,
           pausesUpdatesAutomatically: false,
           activityType: Location.ActivityType?.AutomotiveNavigation,
           showsBackgroundLocationIndicator: true,
           foregroundService: {
             notificationTitle: '⚡ DOMY Conductor Activo',
-            notificationBody: 'GPS activo en segundo plano para entregas y pedidos cercanos',
+            notificationBody: 'Transmitiendo posición GPS en tiempo real',
             notificationColor: '#FF6B00',
             killServiceOnDestroy: false,
           },
         });
       }
     } catch (err) {
-      console.warn('Fallback a watchPositionAsync en primer plano:', err);
-      try {
-        if (!nativeWatchSubscription) {
-          nativeWatchSubscription = await Location.watchPositionAsync(
-            { accuracy: Location.Accuracy.High, timeInterval: 3000, distanceInterval: 3 },
-            (location: any) => {
-              sendCourierLocationUpdate({
-                latitude: location.coords.latitude,
-                longitude: location.coords.longitude,
-                bearing:
-                  typeof location.coords.heading === 'number' && location.coords.heading >= 0
-                    ? location.coords.heading
-                    : 0,
-                speed:
-                  typeof location.coords.speed === 'number' && location.coords.speed >= 0
-                    ? location.coords.speed
-                    : 0,
-              }).catch(() => {});
-            }
-          );
-        }
-      } catch (watchErr) {
-        console.warn('Error al iniciar watchPositionAsync:', watchErr);
-      }
+      console.warn('Foreground Service de segundo plano no disponible (watchPositionAsync activo):', err);
     }
   },
 
@@ -450,6 +544,11 @@ export const locationTracker = {
     if (force && nativeWatchSubscription) {
       nativeWatchSubscription.remove();
       nativeWatchSubscription = null;
+    }
+
+    if (force && nativeHeartbeatInterval) {
+      clearInterval(nativeHeartbeatInterval);
+      nativeHeartbeatInterval = null;
     }
 
     if (force && Location) {

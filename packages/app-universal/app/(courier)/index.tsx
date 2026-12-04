@@ -20,6 +20,7 @@ import { useAuthStore } from '../../stores/authStore';
 import { api } from '../../services/api';
 import { getSocket, joinOrderRoom, onSocketConnect } from '../../services/socket';
 import { locationTracker, setActiveOrdersForTracker, markOrderIdsAsSeen } from '../../services/locationTracker';
+import { haversineDistanceMeters } from '../../services/routeDeviationService';
 import { notificationService } from '../../services/notificationService';
 import { appStorage } from '../../services/storage';
 import { DEFAULT_CITY_CENTER } from '../../services/geocodingService';
@@ -51,6 +52,8 @@ export default function CourierHomeScreen() {
   const [courierLocation, setCourierLocation] = useState<{ latitude: number; longitude: number; bearing?: number } | null>(() =>
     locationTracker.getCachedLocation()
   );
+  const [courierTrail, setCourierTrail] = useState<[number, number][]>([]);
+  const activeOrdersCountRef = useRef<number>(0);
   const [bgGpsGranted, setBgGpsGranted] = useState<boolean>(true);
   const [isAvailable, setIsAvailable] = useState<boolean>(() => appStorage.getItem('courier_is_online') !== 'false');
   const [togglingAvailability, setTogglingAvailability] = useState<boolean>(false);
@@ -151,6 +154,15 @@ export default function CourierHomeScreen() {
         longitude: liveLoc.longitude,
         bearing: liveLoc.bearing,
       });
+      if (activeOrdersCountRef.current > 0) {
+        setCourierTrail((prev) => {
+          if (prev.length === 0) return [[liveLoc.longitude, liveLoc.latitude]];
+          const last = prev[prev.length - 1];
+          const moved = haversineDistanceMeters(last[1], last[0], liveLoc.latitude, liveLoc.longitude);
+          if (moved < 8) return prev;
+          return [...prev, [liveLoc.longitude, liveLoc.latitude] as [number, number]].slice(-250);
+        });
+      }
     });
     return unsubscribe;
   }, []);
@@ -473,8 +485,9 @@ export default function CourierHomeScreen() {
             });
             // 1. Unirse a la sala socket de la orden
             joinOrderRoom(payload.orderId);
-            // 2. Iniciar rastreo de ubicación de inmediato
+            // 2. Iniciar rastreo de ubicación de inmediato y emitir posición actual
             locationTracker.startTracking([payload.orderId]);
+            locationTracker.emitCurrentLocationNow().catch(() => {});
             // 3. Emitir notificación agrupada (primer plano: banner limpio; segundo plano: nativa del SO)
             setActiveNotification({
               id: `assigned_${payload.orderId}`,
@@ -559,7 +572,11 @@ export default function CourierHomeScreen() {
 
   // Sincronizar órdenes activas con el rastreador de GPS en segundo plano sin reiniciar el Foreground Service
   useEffect(() => {
+    activeOrdersCountRef.current = activeOrders.length;
     setActiveOrdersForTracker(activeOrders.map((o) => o.id));
+    if (activeOrders.length === 0) {
+      setCourierTrail([]);
+    }
   }, [activeOrders]);
 
   // Tomar mandado atómicamente
@@ -574,6 +591,9 @@ export default function CourierHomeScreen() {
       setAvailableOrders((prev) => prev.filter((o) => o.orderId !== orderId));
       const orderRes = await api.get<ServiceOrder>(`/api/orders/${orderId}`);
       setActiveOrders((prev) => [orderRes.data, ...prev]);
+      joinOrderRoom(orderRes.data.id);
+      locationTracker.startTracking([orderRes.data.id]);
+      locationTracker.emitCurrentLocationNow().catch(() => {});
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'No se pudo adjudicar el mandado';
       if (Platform.OS === 'web') alert(msg);
@@ -638,6 +658,7 @@ export default function CourierHomeScreen() {
         setActiveOrders((prev) => [orderRes.data, ...prev.filter((o) => o.id !== orderId)]);
         joinOrderRoom(orderRes.data.id);
         locationTracker.startTracking([orderRes.data.id]);
+        locationTracker.emitCurrentLocationNow().catch(() => {});
       }
       setActiveNotification({
         id: `assigned_${orderId}`,
@@ -662,6 +683,7 @@ export default function CourierHomeScreen() {
       setActiveOrders((prev) =>
         prev.map((o) => (o.id === orderId ? { ...o, status: nextStatus } : o))
       );
+      locationTracker.emitCurrentLocationNow().catch(() => {});
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Error actualizando estado';
       if (Platform.OS === 'web') alert(msg);
@@ -726,12 +748,13 @@ export default function CourierHomeScreen() {
       return 0;
     });
 
-  // Determinar ruta según fase activa o preview de orden disponible
+  // Determinar ruta dinámica según fase activa (recalcula desde el GPS vivo en recogida y entrega)
   const currentActive = activeOrders[0];
-  const isHeadingToPickup = currentActive && currentActive.status === 'ACCEPTED';
-  const mapOrigin = isHeadingToPickup
-    ? courierLocation || currentActive.originPoint
-    : currentActive?.originPoint || previewOrder?.originPoint;
+  const isHeadingToPickup = Boolean(
+    currentActive && ['ACCEPTED', 'ARRIVED_AT_ORIGIN', 'PURCHASING'].includes(currentActive.status)
+  );
+  const mapOrigin = currentActive?.originPoint || previewOrder?.originPoint;
+  const mapLiveRouteOrigin = currentActive && courierLocation ? courierLocation : null;
   const mapDestination = isHeadingToPickup
     ? currentActive?.originPoint
     : currentActive?.destinationPoint || previewOrder?.destinationPoint;
@@ -916,7 +939,10 @@ export default function CourierHomeScreen() {
           navigationMode={activeOrders.length > 0}
           userLocation={courierLocation}
           courierLocation={courierLocation}
+          courierVehicleType={(user as any)?.vehicleType}
+          courierTrail={courierTrail}
           origin={mapOrigin}
+          liveRouteOrigin={mapLiveRouteOrigin}
           destination={mapDestination}
           selectedOrderId={previewOrder?.orderId || null}
           onOrderMarkerPress={(orderId) => {

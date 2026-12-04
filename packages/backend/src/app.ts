@@ -48,19 +48,19 @@ app.get('/health', async (_req: Request, res: Response) => {
 app.get('/', (_req: Request, res: Response) => {
   res.json({
     name: 'Plataforma Logística API',
-    version: '1.0.12',
+    version: '1.0.13',
     documentation: 'Especificación SDD en /agent.md',
   });
 });
 
 app.get('/api/version', (_req: Request, res: Response) => {
   res.json({
-    latestVersion: '1.0.12',
-    latestVersionCode: 14,
+    latestVersion: '1.0.13',
+    latestVersionCode: 15,
     minRequiredVersion: '1.0.0',
     apkDownloadUrl: 'https://domiapp.adhsolutions.tech/downloads/domy.apk',
-    releaseNotes: 'Barra superior limpia sin desbordamientos, Radar de Pedidos tipo cortina con contador y pines interactivos en mapa, conductores disponibles moviéndose en vivo estilo Uber/InDrive, límite de saldo negativo -$4.000 COP con alertas, bloqueo de auto-aceptación en contraofertas, contador de mensajes leídos en chat, check verificado con colores DOMY, calificación dinámica en menú y versión sincronizada en login.',
-    releaseDate: '2026-12-02',
+    releaseNotes: 'Seguimiento en vivo real del vehículo sobre el mapa con animación fluida y giro direccional, rastro del recorrido real en cian, recálculo dinámico de ruta por calles conforme avanza el conductor, GPS continuo reforzado en Android (primer y segundo plano) y alerta inteligente de desvíos diferenciada entre Transporte y Domicilios/Mandados.',
+    releaseDate: '2026-12-03',
   });
 });
 

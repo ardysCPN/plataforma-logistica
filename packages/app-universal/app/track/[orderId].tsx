@@ -4,6 +4,7 @@ import { useLocalSearchParams } from 'expo-router';
 import { UniversalMap } from '../../components/map/UniversalMap';
 import { api } from '../../services/api';
 import { getSocket } from '../../services/socket';
+import { haversineDistanceMeters } from '../../services/routeDeviationService';
 import { SOCKET_EVENTS, GeoPoint } from '@plataforma/shared';
 import { formatServiceType, formatOrderStatus, formatVehicleType } from '../../utils/formatters';
 
@@ -30,8 +31,19 @@ export default function PublicTrackScreen() {
   const { orderId } = useLocalSearchParams<{ orderId: string }>();
   const [order, setOrder] = useState<PublicOrderData | null>(null);
   const [courierLocation, setCourierLocation] = useState<{ latitude: number; longitude: number; bearing?: number } | null>(null);
+  const [courierTrail, setCourierTrail] = useState<[number, number][]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const applyCourierPos = (loc: { latitude: number; longitude: number; bearing?: number }) => {
+    setCourierLocation(loc);
+    setCourierTrail((prev) => {
+      if (prev.length === 0) return [[loc.longitude, loc.latitude]];
+      const last = prev[prev.length - 1];
+      if (haversineDistanceMeters(last[1], last[0], loc.latitude, loc.longitude) < 8) return prev;
+      return [...prev, [loc.longitude, loc.latitude] as [number, number]].slice(-250);
+    });
+  };
 
   useEffect(() => {
     if (!orderId) return;
@@ -45,9 +57,10 @@ export default function PublicTrackScreen() {
         if (isMounted) {
           setOrder(res.data);
           if (res.data.courier?.location) {
-            setCourierLocation({
+            applyCourierPos({
               latitude: res.data.courier.location.latitude,
               longitude: res.data.courier.location.longitude,
+              bearing: res.data.courier.location.bearing,
             });
           }
           setLoading(false);
@@ -66,7 +79,7 @@ export default function PublicTrackScreen() {
 
     const handleFeed = (feed: { orderId: string; latitude: number; longitude: number; bearing?: number }) => {
       if (feed.orderId === orderId && isMounted) {
-        setCourierLocation({ latitude: feed.latitude, longitude: feed.longitude, bearing: feed.bearing });
+        applyCourierPos({ latitude: feed.latitude, longitude: feed.longitude, bearing: feed.bearing });
       }
     };
 
@@ -79,14 +92,14 @@ export default function PublicTrackScreen() {
     socket.on(SOCKET_EVENTS.LOCATION_CLIENT_FEED, handleFeed);
     socket.on(SOCKET_EVENTS.ORDER_STATUS_CHANGE, handleStatusChange);
 
-    // Respaldo de sondeo continuo cada 5 segundos para telemetría constante
+    // Respaldo de sondeo continuo cada 4 segundos para telemetría constante
     const pollInterval = setInterval(() => {
       if (!isMounted) return;
       api.get<PublicOrderData>(`/api/orders/public-track/${orderId}`)
         .then((res) => {
           if (!isMounted || !res.data) return;
           if (res.data.courier?.location) {
-            setCourierLocation({
+            applyCourierPos({
               latitude: res.data.courier.location.latitude,
               longitude: res.data.courier.location.longitude,
               bearing: res.data.courier.location.bearing,
@@ -97,7 +110,7 @@ export default function PublicTrackScreen() {
           }
         })
         .catch(() => {});
-    }, 5000);
+    }, 4000);
 
     return () => {
       isMounted = false;
@@ -171,9 +184,16 @@ export default function PublicTrackScreen() {
         <UniversalMap
           center={courierLocation || order.originPoint}
           origin={order.originPoint}
-          destination={order.destinationPoint}
+          liveRouteOrigin={!isCompleted && !isCancelled ? courierLocation : null}
+          destination={
+            ['ACCEPTED', 'ARRIVED_AT_ORIGIN', 'PURCHASING'].includes(order.status)
+              ? order.originPoint
+              : order.destinationPoint
+          }
           courierLocation={courierLocation}
-          zoom={14}
+          courierVehicleType={order.courier?.vehicleType}
+          courierTrail={courierTrail}
+          zoom={15}
         />
       </View>
 
